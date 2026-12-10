@@ -33,6 +33,19 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 	if err := ValidateCustomOutboundsForKernel(n.CustomOutbounds, kernelType, additionalTags); err != nil {
 		return fmt.Errorf("validate custom outbounds: %w", err)
 	}
+	// A configured forwarding rule must not silently turn into direct or block.
+	exactTags := map[string]bool{"direct": true, "block": true}
+	for _, outbound := range n.CustomOutbounds {
+		exactTags[outbound.Tag] = true
+	}
+	for _, tag := range additionalTags {
+		exactTags[tag] = true
+	}
+	for _, rule := range n.Routes {
+		if rule.Action == "proxy" && strings.HasPrefix(rule.ActionValue, "xboard-exit-") && !exactTags[rule.ActionValue] {
+			return fmt.Errorf("panel route references unknown outbound %q", rule.ActionValue)
+		}
+	}
 	if err := ValidateCustomRouteRules(n.CustomRouteRules, kernelType, availableTags); err != nil {
 		return fmt.Errorf("validate custom route rules: %w", err)
 	}

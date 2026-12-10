@@ -27,7 +27,7 @@ DEFAULT_ACTION="install"
 DEFAULT_RELEASE_VERSION="latest"
 DEFAULT_LOG_LEVEL="info"
 DEFAULT_KERNEL_LOG_LEVEL="warn"
-DEFAULT_DOWNLOAD_BASE="https://github.com/cedar2025/xboard-node/releases"
+DEFAULT_DOWNLOAD_BASE="https://github.com/mydss-dev/Xboard-Node/releases"
 
 ACTION="${DEFAULT_ACTION}"
 MODE=""
@@ -187,7 +187,8 @@ usage() {
     --node-type, -T     Explicit node type for node mode
     --kernel, -k        singbox or xray (default: singbox)
     --version           Release version or latest (default: latest)
-    --binary            Use a local xboard-node binary path instead of downloading
+    --binary            Explicit local xboard-node binary path instead of downloading
+    --xbctl-binary      Explicit local xbctl binary path instead of downloading
     --xbctl-binary      Use a local xbctl binary path instead of downloading
     --health-port       Local health port (default: 65530, use 0 to disable)
     --gomemlimit        Runtime GOMEMLIMIT value, e.g. 256MiB
@@ -469,14 +470,6 @@ select_binary_source() {
         echo "$BINARY_SOURCE"
         return
     fi
-    if [ -f "./xboard-node" ]; then
-        echo "./xboard-node"
-        return
-    fi
-    if [ -f "./xboard-node-linux-${ARCH}" ]; then
-        echo "./xboard-node-linux-${ARCH}"
-        return
-    fi
     echo ""
 }
 
@@ -489,6 +482,20 @@ resolve_download_url() {
     fi
 }
 
+download_verified_binary() {
+    local artifact="$1" staged="$2" expected actual
+    resolve_download_url "$artifact"
+    log_step "Downloading binary: ${DOWNLOAD_URL}"
+    curl -fsSL "$DOWNLOAD_URL" -o "$staged" || return 1
+    expected=$(curl -fsSL "${DOWNLOAD_URL}.sha256") || return 1
+    expected=${expected%% *}
+    actual=$(sha256sum "$staged") || return 1
+    if ! [[ "$expected" =~ ^[a-f0-9]{64}$ ]] || [ "${actual%% *}" != "$expected" ]; then
+        log_error "SHA-256 mismatch for ${artifact}"
+        return 1
+    fi
+}
+
 stage_binary() {
     local staged="$TMP_DIR/xboard-node"
     local local_src
@@ -497,10 +504,8 @@ stage_binary() {
         log_step "Using local binary: ${local_src}"
         cp "$local_src" "$staged"
     else
-        resolve_download_url "xboard-node-linux-${ARCH}"
-        log_step "Downloading binary: ${DOWNLOAD_URL}"
-        if ! curl -fsSL "$DOWNLOAD_URL" -o "$staged"; then
-            log_error "Failed to download binary from ${DOWNLOAD_URL}"
+        if ! download_verified_binary "xboard-node-linux-${ARCH}" "$staged"; then
+            log_error "Failed to download or verify ${DOWNLOAD_URL}"
             exit 1
         fi
     fi
@@ -520,19 +525,13 @@ stage_xbctl() {
             exit 1
         fi
         local_src="$CLI_BINARY_SOURCE"
-    elif [ -f "./xbctl" ]; then
-        local_src="./xbctl"
-    elif [ -f "./xbctl-linux-${ARCH}" ]; then
-        local_src="./xbctl-linux-${ARCH}"
     fi
     if [ -n "$local_src" ]; then
         log_step "Using local xbctl binary: ${local_src}"
         cp "$local_src" "$staged"
     else
-        resolve_download_url "xbctl-linux-${ARCH}"
-        log_step "Downloading xbctl: ${DOWNLOAD_URL}"
-        if ! curl -fsSL "$DOWNLOAD_URL" -o "$staged"; then
-            log_error "Failed to download xbctl from ${DOWNLOAD_URL}"
+        if ! download_verified_binary "xbctl-linux-${ARCH}" "$staged"; then
+            log_error "Failed to download or verify ${DOWNLOAD_URL}"
             exit 1
         fi
     fi
@@ -592,7 +591,7 @@ render_service() {
     cat >"$TMP_DIR/${SERVICE_NAME}" <<EOF_UNIT
 [Unit]
 Description=Xboard Node Backend
-Documentation=https://github.com/cedar2025/xboard-node
+Documentation=https://github.com/mydss-dev/Xboard-Node
 After=network-online.target
 Wants=network-online.target
 

@@ -14,33 +14,41 @@ Node backend for [Xboard](https://github.com/cedar2025/Xboard). Supports `sing-b
 
 ## Install
 
-### Docker
+### Docker (including an Alpine host with Docker)
+
+Use a published, versioned image. Copy `config.yml.example` to `config.yml` and
+configure the machine instance; do not commit credentials.
 
 ```bash
-docker run -d --restart=always --network=host \
-  -e apiHost=https://panel.com -e apiKey=TOKEN -e nodeID=1 \
-  ghcr.io/cedar2025/xboard-node:latest
+VERSION=v1.13-mydss.1
+docker run -d --name xboard-node --restart=always --network=host \
+  -v "$PWD/config.yml:/etc/xboard-node/config.yml:ro" \
+  "ghcr.io/mydss-dev/xboard-node:${VERSION}"
 ```
 
-### Docker Compose
+### Installer (Linux with systemd)
+
+Use the machine install command from your XBoard admin panel. It installs
+the script and both binaries from the exact same release. On a Debian/Ubuntu
+test host the equivalent flow is:
 
 ```bash
-git clone -b compose --depth 1 https://github.com/cedar2025/xboard-node.git
-cd xboard-node
-vim config/config.yml   # set panel.url / token / node_id
-docker compose up -d
+VERSION=v1.13-mydss.1
+curl -fsSLo install.sh "https://github.com/mydss-dev/Xboard-Node/releases/download/${VERSION}/install.sh" &&
+  sudo bash install.sh --version "$VERSION" --mode machine \
+    --panel https://panel.example.com --token TOKEN --machine-id 1
 ```
 
-### Installer (Linux systemd)
+Use `bash` directly when already root. This installer does not support
+Alpine/OpenRC. Use a fresh test machine first.
 
-```bash
-# Node mode
-curl -fsSL https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh | \
-  sudo bash -s -- --mode node --panel https://panel.example.com --token TOKEN --node-id 1
+### Preparing an owned release
 
-# Machine mode
-curl -fsSL https://raw.githubusercontent.com/cedar2025/xboard-node/dev/install.sh | \
-  sudo bash -s -- --mode machine --panel https://panel.example.com --token TOKEN --machine-id 1
+A version tag triggers tests on Linux, AMD64/ARM64 builds, and a draft GitHub
+Release with `install.sh`, both binaries for each architecture, and SHA-256
+files. Check that all assets exist before publishing the release and before
+enabling that panel install command. `xbctl upgrade --version <tag>` uses the
+owned release and verifies both binaries before replacing installed files.
 
 ## xbctl
 

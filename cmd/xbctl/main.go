@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +32,7 @@ const (
 	serviceName            = "xboard-node.service"
 	serviceFilePath        = "/etc/systemd/system/xboard-node.service"
 	defaultInstallRoot     = "/etc/xboard-node"
-	downloadBase           = "https://github.com/cedar2025/xboard-node/releases"
+	downloadBase           = "https://github.com/mydss-dev/Xboard-Node/releases"
 )
 
 var (
@@ -54,7 +56,7 @@ type fileRootConfig struct {
 	WS        *config.WSConfig   `yaml:"ws,omitempty"`
 	Runtime   *fileRuntimeConfig `yaml:"runtime,omitempty"`
 	Cert      *config.CertConfig `yaml:"cert,omitempty"`
-	Instances []fileInstance      `yaml:"instances,omitempty"`
+	Instances []fileInstance     `yaml:"instances,omitempty"`
 }
 
 type fileInstance struct {
@@ -410,12 +412,12 @@ func runUpgrade(args []string) error {
 	cliURL := resolveDownloadURL(fmt.Sprintf("xbctl-linux-%s", arch), version)
 
 	fmt.Printf("Downloading %s...\n", binaryURL)
-	if err := downloadFile(binaryURL, newBinary); err != nil {
+	if err := downloadVerifiedFile(binaryURL, newBinary); err != nil {
 		return fmt.Errorf("download binary: %w", err)
 	}
 
 	fmt.Printf("Downloading %s...\n", cliURL)
-	if err := downloadFile(cliURL, newCLI); err != nil {
+	if err := downloadVerifiedFile(cliURL, newCLI); err != nil {
 		os.Remove(newBinary)
 		return fmt.Errorf("download xbctl: %w", err)
 	}
@@ -597,6 +599,55 @@ func resolveDownloadURL(artifact, version string) string {
 		return downloadBase + "/latest/download/" + artifact
 	}
 	return downloadBase + "/download/" + version + "/" + artifact
+}
+
+func downloadVerifiedFile(url, dest string) error {
+	client := &http.Client{Timeout: 120 * time.Second}
+	resp, err := client.Get(url + ".sha256")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("checksum download: HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if err != nil {
+		return err
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) == 0 || len(fields[0]) != sha256.Size*2 {
+		return errors.New("missing or invalid release SHA-256")
+	}
+	expected, err := hex.DecodeString(fields[0])
+	if err != nil {
+		return fmt.Errorf("invalid release SHA-256: %w", err)
+	}
+	if err := downloadFile(url, dest); err != nil {
+		os.Remove(dest)
+		return err
+	}
+	err = verifyBinary(dest, expected)
+	if err != nil {
+		os.Remove(dest)
+	}
+	return err
+}
+
+func verifyBinary(file string, expected []byte) error {
+	f, err := os.Open(file)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, f); err != nil {
+		return err
+	}
+	if !bytes.Equal(hash.Sum(nil), expected) {
+		return errors.New("downloaded binary SHA-256 mismatch")
+	}
+	return nil
 }
 
 func downloadFile(url, dest string) error {
@@ -1157,7 +1208,7 @@ func latestInstanceID(instances []*config.Config) string {
 func regenerateServiceFile() error {
 	unit := fmt.Sprintf(`[Unit]
 Description=Xboard Node Backend
-Documentation=https://github.com/cedar2025/xboard-node
+Documentation=https://github.com/mydss-dev/Xboard-Node
 After=network-online.target
 Wants=network-online.target
 

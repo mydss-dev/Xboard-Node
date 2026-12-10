@@ -572,3 +572,40 @@ func TestExtractECHServerKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedVLESSExitConfig(t *testing.T) {
+	const tag = "xboard-exit-7-32"
+	nc := &model.NodeSpec{
+		Protocol: "socks", ListenIP: "127.0.0.1", ServerPort: 1080,
+		Routes: []model.RouteRule{{Match: []string{"example.test"}, Action: "proxy", ActionValue: tag}},
+		CustomOutbounds: []model.OutboundConfig{{
+			Tag: tag, Protocol: "vless", Settings: M{
+				"server": "us.example.test", "server_port": 443,
+				"uuid": "36433ea3-331a-4500-95a6-a310fd55f13a",
+				"tls":  M{"enabled": true, "server_name": "us.example.test"},
+			},
+		}},
+	}
+	if err := model.ValidateNodeSpec(nc, testKernelCfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg := buildConfig(testKernelCfg, nc, testUsers, kernel.TLSCert{})
+	out := cfg["outbounds"].([]M)
+	if out[0]["tag"] != "direct" || out[1]["tag"] != tag {
+		t.Fatalf("unexpected default/managed outbounds: %v", out)
+	}
+	if v := out[1]["settings"].(M)["vnext"].([]M)[0]["address"]; v != "us.example.test" {
+		t.Fatalf("unexpected server: %v", v)
+	}
+	if out[1]["streamSettings"].(M)["security"] != "tls" {
+		t.Fatal("TLS was lost")
+	}
+	rules := cfg["routing"].(M)["rules"].([]M)
+	if rules[len(rules)-1]["outboundTag"] != tag {
+		t.Fatal("matching traffic is not bound to the managed outbound")
+	}
+	nc.CustomOutbounds = nil
+	if err := model.ValidateNodeSpec(nc, testKernelCfg); err == nil {
+		t.Fatal("missing managed outbound accepted")
+	}
+}

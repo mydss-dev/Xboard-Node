@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -92,7 +93,10 @@ func (s *SingBox) Protocols() []string {
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.startLocked(nodeConfig, users, tls)
+}
 
+func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
 	data, err := json.Marshal(cfgMap)
 	if err != nil {
@@ -199,6 +203,18 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	if s.box == nil {
 		return fmt.Errorf("not running")
 	}
+	if s.nodeConfig != nil && !reflect.DeepEqual(s.nodeConfig.CustomOutbounds, nodeConfig.CustomOutbounds) {
+		// Updating routing rules alone leaves the old outbound manager running.
+		previous, previousUsers, previousTLS := s.nodeConfig, s.users, s.tls
+		s.stop()
+		if err := s.startLocked(nodeConfig, users, tls); err != nil {
+			if restoreErr := s.startLocked(previous, previousUsers, previousTLS); restoreErr != nil {
+				return fmt.Errorf("replace outbounds: %w; restore previous config: %v", err, restoreErr)
+			}
+			return fmt.Errorf("replace outbounds (previous config restored): %w", err)
+		}
+		return nil
+	}
 
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
 	data, err := json.Marshal(cfgMap)
@@ -223,7 +239,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 
 	// Update routing rules
 	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
-		nlog.Core().Debug("routing reload failed", "error", err)
+		return fmt.Errorf("reload routing: %w", err)
 	} else {
 		nlog.Core().Debug("sing-box routing reloaded")
 	}

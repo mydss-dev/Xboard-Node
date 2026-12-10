@@ -887,3 +887,36 @@ func TestExtractECHInbound(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedVLESSExitConfig(t *testing.T) {
+	const tag = "xboard-exit-7-32"
+	kcfg := config.KernelConfig{Type: "singbox"}
+	nc := &model.NodeSpec{
+		Protocol: "socks", ListenIP: "127.0.0.1", ServerPort: 1080,
+		Routes: []model.RouteRule{{Match: []string{"example.test"}, Action: "proxy", ActionValue: tag}},
+		CustomOutbounds: []model.OutboundConfig{{
+			Tag: tag, Protocol: "vless", Settings: M{
+				"server": "us.example.test", "server_port": 443,
+				"uuid": "36433ea3-331a-4500-95a6-a310fd55f13a",
+				"tls":  M{"enabled": true, "server_name": "us.example.test"},
+			},
+		}},
+	}
+	if err := model.ValidateNodeSpec(nc, kcfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg := buildConfig(kcfg, nc, testUsers, kernel.TLSCert{})
+	out := cfg["outbounds"].([]M)
+	if out[1]["tag"] != tag || out[1]["server"] != "us.example.test" || out[1]["tls"].(M)["enabled"] != true {
+		t.Fatal("managed outbound or TLS settings were lost")
+	}
+	route := cfg["route"].(M)
+	rules := route["rules"].([]M)
+	if route["final"] != "direct" || rules[len(rules)-1]["outbound"] != tag {
+		t.Fatal("unexpected unmatched/matched traffic targets")
+	}
+	nc.CustomOutbounds = nil
+	if err := model.ValidateNodeSpec(nc, kcfg); err == nil {
+		t.Fatal("missing managed outbound accepted")
+	}
+}

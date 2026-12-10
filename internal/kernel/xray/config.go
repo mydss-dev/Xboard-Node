@@ -92,6 +92,42 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 		"protocol": oc.Protocol,
 		"tag":      oc.Tag,
 	}
+	// The panel's managed VLESS exit sends flat, client-side settings.
+	// Keep native Xray settings for the existing custom-outbound contract.
+	if oc.Protocol == "vless" && strings.HasPrefix(oc.Tag, "xboard-exit-") {
+		user := M{"id": oc.Settings["uuid"], "encryption": "none"}
+		if flow, ok := oc.Settings["flow"].(string); ok && flow != "" {
+			user["flow"] = flow
+		}
+		m["settings"] = M{"vnext": []M{{
+			"address": oc.Settings["server"],
+			"port":    oc.Settings["server_port"],
+			"users":   []M{user},
+		}}}
+		if tls, ok := oc.Settings["tls"].(map[string]any); ok {
+			if reality, ok := tls["reality"].(map[string]any); ok {
+				utls, _ := tls["utls"].(map[string]any)
+				m["streamSettings"] = M{
+					"network":  "tcp",
+					"security": "reality",
+					"realitySettings": M{
+						"serverName":  tls["server_name"],
+						"fingerprint": utls["fingerprint"],
+						"publicKey":   reality["public_key"],
+						"shortId":     reality["short_id"],
+					},
+				}
+			} else {
+				m["streamSettings"] = M{
+					"network":     "tcp",
+					"security":    "tls",
+					"tlsSettings": M{"serverName": tls["server_name"]},
+				}
+			}
+		}
+		return m
+	}
+
 	if len(oc.Settings) > 0 {
 		m["settings"] = oc.Settings
 	}
