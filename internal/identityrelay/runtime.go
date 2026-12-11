@@ -151,7 +151,10 @@ func Load(path string, nodeID int) (*Runtime, error) {
 		Authorize: func(_ context.Context, p Peer, uid uint64, _ string) (<-chan struct{}, bool) {
 			return r.authorize(p, uid)
 		},
-		DialTarget: dialPublicTarget, Record: func(Usage) {},
+		DialTarget: dialPublicTarget,
+		DialPacketTarget: func(ctx context.Context, target string) (net.Conn, error) {
+			return dialPublicNetwork(ctx, "udp", target)
+		}, Record: func(Usage) {},
 		Count: func(up, down int64) { r.up.Add(up); r.down.Add(down) },
 	}
 	r.server = &http.Server{
@@ -313,6 +316,18 @@ func (r *Runtime) HasTarget(id int) bool {
 }
 
 func (r *Runtime) Dial(ctx context.Context, exit int, uid uint64, target string) (net.Conn, error) {
+	return r.dial(ctx, exit, uid, target, false)
+}
+
+func (r *Runtime) DialPacket(ctx context.Context, exit int, uid uint64, target string) (PacketTunnel, error) {
+	conn, err := r.dial(ctx, exit, uid, target, true)
+	if err != nil {
+		return nil, err
+	}
+	return wrapPackets(conn, target), nil
+}
+
+func (r *Runtime) dial(ctx context.Context, exit int, uid uint64, target string, packet bool) (net.Conn, error) {
 	if r == nil {
 		return nil, errors.New("relay not configured")
 	}
@@ -332,7 +347,7 @@ func (r *Runtime) Dial(ctx context.Context, exit int, uid uint64, target string)
 		case <-stop:
 		}
 	}()
-	conn, err := client.Dial(dialCtx, uid, target)
+	conn, err := client.dial(dialCtx, uid, target, packet)
 	if err != nil {
 		close(stop)
 		cancel()
@@ -403,6 +418,10 @@ func publicTarget(ip netip.Addr) bool {
 }
 
 func dialPublicTarget(ctx context.Context, target string) (net.Conn, error) {
+	return dialPublicNetwork(ctx, "tcp", target)
+}
+
+func dialPublicNetwork(ctx context.Context, network string, target string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, err
@@ -416,7 +435,7 @@ func dialPublicTarget(ctx context.Context, target string) (net.Conn, error) {
 			continue
 		}
 		// Dial the validated address, never resolve the hostname again.
-		c, err := (&net.Dialer{}).DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), port))
+		c, err := (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 		if err == nil {
 			return c, nil
 		}

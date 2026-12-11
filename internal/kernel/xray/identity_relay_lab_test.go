@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"strconv"
+	"fmt"
 	"testing"
 	"time"
 
@@ -20,7 +20,8 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 	f := lab.New(t)
 	directTarget := lab.Echo(t)
 	users := []model.UserSpec{{ID: 101, UUID: "5593ccbf-d7c5-438d-93b4-89a8318a3a03"}, {ID: 202, UUID: "af301bab-a40b-4f90-83d7-d5ff31ef5ee0"}}
-	relayRuntime := f.SourceRuntime(t, 24, map[uint64]string{101: users[0].UUID, 202: users[1].UUID})
+	keys := map[uint64]string{101: users[0].UUID, 202: users[1].UUID}
+	relayRuntime := f.SourceRuntime(t, 24, keys)
 	ports := []int{lab.Port(t), lab.Port(t), lab.Port(t), lab.Port(t), lab.Port(t)}
 	inbounds := []M{}
 	for i, proto := range []string{"vless", "trojan", "vmess", "shadowsocks", "hysteria"} {
@@ -41,10 +42,11 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 		"policy":    M{"levels": M{"0": M{"statsUserUplink": true, "statsUserDownlink": true}}},
 		"inbounds":  inbounds,
 		"outbounds": []M{{"protocol": "freedom", "tag": "direct"}, {"protocol": "freedom", "tag": "relay"}},
-		"routing":   M{"rules": []M{{"type": "field", "port": strconv.Itoa(lab.PortOf(t, f.Origin)), "outboundTag": "relay"}}},
+		"routing":   M{"rules": []M{{"type": "field", "port": fmt.Sprintf("%d,%d", lab.PortOf(t, f.Origin), lab.PortOf(t, f.PacketOrigin)), "outboundTag": "relay"}}},
 	}
 	node := startIdentityLabXray(t, serverConfig, relayRuntime)
 	k := &Xray{instance: node, users: users, cumTraffic: map[int][2]int64{}}
+	base := map[int]int64{}
 	for i, proto := range []string{"vless", "trojan", "vmess", "shadowsocks", "hysteria"} {
 		t.Run(proto, func(t *testing.T) {
 			port := lab.Port(t)
@@ -68,7 +70,7 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 			}
 			startIdentityLabXray(t, M{
 				"log":       M{"loglevel": "none", "access": "none", "error": "none"},
-				"inbounds":  []M{{"protocol": "socks", "tag": "client", "listen": "127.0.0.1", "port": port, "settings": M{"auth": "noauth"}}},
+				"inbounds":  []M{{"protocol": "socks", "tag": "client", "listen": "127.0.0.1", "port": port, "settings": M{"auth": "noauth", "udp": true}}},
 				"outbounds": []M{ob},
 			}, nil)
 			lab.Probe(t, port, f.Origin)
@@ -81,12 +83,12 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 				t.Fatal("no exit usage")
 			}
 			traffic, e := k.aggregateStats()
-			if want := int64(4 + 8*(i/len(users))); e != nil || traffic[users[i%len(users)].ID] != [2]int64{want, want} {
+			if want := base[users[i%len(users)].ID] + 4; e != nil || traffic[users[i%len(users)].ID] != [2]int64{want, want} {
 				t.Fatalf("wrong entry statistics: %v %v", traffic, e)
 			}
 			lab.Probe(t, port, directTarget)
 			traffic, e = k.aggregateStats()
-			if want := int64(8 + 8*(i/len(users))); e != nil || traffic[users[i%len(users)].ID] != [2]int64{want, want} {
+			if want := base[users[i%len(users)].ID] + 8; e != nil || traffic[users[i%len(users)].ID] != [2]int64{want, want} {
 				t.Fatalf("unmatched traffic not counted at entry: %v %v", traffic, e)
 			}
 			select {
@@ -94,9 +96,53 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 				t.Fatalf("unmatched traffic reached relay: %+v", u)
 			default:
 			}
+			u := users[i%len(users)]
+			base[u.ID] += 8
+			lab.ProbeUDP(t, port, f.PacketOrigin)
+			relayRuntime.SetUsers(nil)
+			select {
+			case got := <-f.Usage:
+				if got.UserID != uint64(u.ID) || got.Up != 7 || got.Down != 7 {
+					t.Fatalf("wrong exit packet stats: %+v", got)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("no exit packet usage")
+			}
+			relayRuntime.SetUsers(keys)
+			base[u.ID] += 7
+			traffic, e = k.aggregateStats()
+			if want := base[u.ID]; e != nil || traffic[u.ID] != [2]int64{want, want} {
+				t.Fatalf("wrong entry packet stats: %v %v", traffic, e)
+			}
 
 		})
 	}
+	t.Run("vless-xudp", func(t *testing.T) {
+		port := lab.Port(t)
+		u := users[0]
+		startIdentityLabXray(t, M{
+			"log":      M{"loglevel": "none", "access": "none", "error": "none"},
+			"inbounds": []M{{"protocol": "socks", "tag": "client", "listen": "127.0.0.1", "port": port, "settings": M{"auth": "noauth", "udp": true}}},
+			"outbounds": []M{{"protocol": "vless", "tag": "entry",
+				"mux":      M{"enabled": true, "concurrency": -1, "xudpConcurrency": 4, "xudpProxyUDP443": "allow"},
+				"settings": M{"vnext": []M{{"address": "127.0.0.1", "port": ports[0], "users": []M{{"id": u.UUID, "encryption": "none"}}}}}}},
+		}, nil)
+		lab.ProbeUDP(t, port, f.PacketOrigin)
+		relayRuntime.SetUsers(nil)
+		select {
+		case got := <-f.Usage:
+			if got.UserID != uint64(u.ID) || got.Up != 7 || got.Down != 7 {
+				t.Fatalf("wrong XUDP exit statistics: %+v", got)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("no XUDP exit usage")
+		}
+		traffic, e := k.aggregateStats()
+		if want := base[u.ID] + 7; e != nil || traffic[u.ID] != [2]int64{want, want} {
+			t.Fatalf("wrong XUDP entry statistics: %v %v", traffic, e)
+		}
+	})
+
 }
 func startIdentityLabXray(t *testing.T, v M, relay *identityrelay.Runtime) *core.Instance {
 	t.Helper()

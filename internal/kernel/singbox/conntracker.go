@@ -272,15 +272,23 @@ func (t *ConnTracker) RoutedConnection(
 func (t *ConnTracker) RoutedPacketConnection(
 	ctx context.Context, conn N.PacketConn,
 	metadata adapter.InboundContext,
-	_ adapter.Rule, _ adapter.Outbound,
+	_ adapter.Rule, outbound adapter.Outbound,
 ) N.PacketConn {
 	uuid := metadata.User
+	relay, isRelay := outbound.(*identityOutbound)
+	if isRelay && metadata.InboundType == "naive" {
+		uuid = relay.authenticatedUserKey(metadata)
+	}
 	sourceIP := metadata.Source.Addr.String()
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
 	us := t.users[uid]
 	t.usersMu.RUnlock()
+	if isRelay && us == nil {
+		_ = conn.Close()
+		return conn
+	}
 
 	// Device limit gate-keeping
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
@@ -305,7 +313,7 @@ func (t *ConnTracker) RoutedPacketConnection(
 		lim = (*slf)(uuid)
 	}
 
-	return &trackedPacketConn{
+	tracked := &trackedPacketConn{
 		PacketConn: conn,
 		tracker:    t,
 		us:         us,
@@ -315,7 +323,22 @@ func (t *ConnTracker) RoutedPacketConnection(
 		limiter:    lim,
 		ctx:        ctx,
 	}
+	if isRelay {
+		// Keep both accounting and rate limits on the actual packet I/O. The
+		// generic fast-path unwrap can bypass the ingress packet writer.
+		return relayTrackedPackets{PacketConn: tracked, front: N.CalculateFrontHeadroom(conn), rear: N.CalculateRearHeadroom(conn)}
+	}
+	return tracked
 }
+
+// Do not expose fast-path unwrapping interfaces for charged relay data.
+type relayTrackedPackets struct {
+	N.PacketConn
+	front, rear int
+}
+
+func (c relayTrackedPackets) FrontHeadroom() int { return c.front }
+func (c relayTrackedPackets) RearHeadroom() int  { return c.rear }
 
 // checkDeviceGate rejects connections exceeding device limit.
 // Strategy: merge local + global state when fresh; local-only when stale.

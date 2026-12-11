@@ -3,6 +3,7 @@
 package lab
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -36,7 +37,7 @@ type Fixture struct {
 	Client                         identityrelay.Client
 	Other                          identityrelay.Client
 	NoCert                         identityrelay.Client
-	Origin                         string
+	Origin, PacketOrigin           string
 	Usage                          <-chan identityrelay.Usage
 }
 
@@ -87,19 +88,26 @@ func New(t *testing.T) Fixture {
 		return l
 	}
 	origin := Echo(t)
+	packetOrigin := EchoUDP(t)
 	relay := listen()
 	usage := make(chan identityrelay.Usage, 16)
 	revoked := map[uint64]chan struct{}{101: make(chan struct{}), 202: make(chan struct{})}
 	var revoke sync.Mutex
 	h := identityrelay.Server{
 		Authorize: func(_ context.Context, p identityrelay.Peer, id uint64, target string) (<-chan struct{}, bool) {
-			return revoked[id], p == goodPeer && revoked[id] != nil && target == origin
+			return revoked[id], p == goodPeer && revoked[id] != nil && (target == origin || target == packetOrigin)
 		},
 		DialTarget: func(ctx context.Context, target string) (net.Conn, error) {
 			if target != origin {
 				return nil, errors.New("lab origin only")
 			}
 			return (&net.Dialer{}).DialContext(ctx, "tcp", target)
+		},
+		DialPacketTarget: func(ctx context.Context, target string) (net.Conn, error) {
+			if target != packetOrigin {
+				return nil, errors.New("lab packet origin only")
+			}
+			return (&net.Dialer{}).DialContext(ctx, "udp", target)
 		},
 		Record: func(u identityrelay.Usage) { usage <- u },
 	}
@@ -128,7 +136,7 @@ func New(t *testing.T) Fixture {
 		ServerPEM:    string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverCertificate.Certificate[0]})),
 		ServerKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})),
 		CAPEM:        string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER})),
-		Client:       client(good), Other: client(other), NoCert: client(), Origin: origin, Usage: usage}
+		Client:       client(good), Other: client(other), NoCert: client(), Origin: origin, PacketOrigin: packetOrigin, Usage: usage}
 }
 
 // Echo starts a loopback-only origin for payload verification.
@@ -275,4 +283,97 @@ func (f Fixture) SourceRuntime(t *testing.T, exit int, users map[uint64]string) 
 	t.Cleanup(r.Close)
 	r.SetUsers(users)
 	return r
+}
+
+func EchoUDP(t *testing.T) string {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	go func() {
+		b := make([]byte, 65507)
+		for {
+			n, a, err := c.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			if _, err = c.WriteToUDP(b[:n], a); err != nil {
+				return
+			}
+		}
+	}()
+	return c.LocalAddr().String()
+}
+
+// ProbeUDP exercises the actual SOCKS5 UDP-associate wire path and checks that
+// adjacent datagrams retain the two independent payloads.
+func ProbeUDP(t *testing.T, port int, target string) {
+	t.Helper()
+	client, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err = client.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var auth [2]byte
+	if _, err = io.ReadFull(client, auth[:]); err != nil || auth != [2]byte{5, 0} {
+		t.Fatalf("UDP SOCKS auth %v %v", auth, err)
+	}
+	if _, err = client.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var base [4]byte
+	if _, err = io.ReadFull(client, base[:]); err != nil || base[1] != 0 {
+		t.Fatalf("UDP SOCKS associate %v %v", base, err)
+	}
+	size := 4
+	if base[3] == 4 {
+		size = 16
+	} else if base[3] != 1 {
+		t.Fatalf("UDP SOCKS response type %v", base)
+	}
+	raw := make([]byte, size+2)
+	if _, err = io.ReadFull(client, raw); err != nil {
+		t.Fatal(err)
+	}
+	ip := net.IP(raw[:size])
+	if ip.IsUnspecified() {
+		ip = net.IPv4(127, 0, 0, 1)
+	}
+	relay := &net.UDPAddr{IP: ip, Port: int(raw[size])*256 + int(raw[size+1])}
+	c, err := net.DialUDP("udp", nil, relay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	dest, err := net.ResolveUDPAddr("udp4", target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := append([]byte{0, 0, 0, 1}, dest.IP.To4()...)
+	header = append(header, byte(dest.Port>>8), byte(dest.Port))
+	for _, body := range []string{"one", "two!"} {
+		if _, err = c.Write(append(append([]byte(nil), header...), body...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remaining := map[string]bool{"one": true, "two!": true}
+	for range 2 {
+		var reply [1024]byte
+		n, err := c.Read(reply[:])
+		if err != nil || n < len(header) || !bytes.Equal(reply[:len(header)], header) {
+			t.Fatalf("SOCKS UDP reply %x; want target %s: %v", reply[:n], target, err)
+		}
+		payload := string(reply[len(header):n])
+		if !remaining[payload] {
+			t.Fatalf("unexpected or duplicate SOCKS UDP payload %q", payload)
+		}
+		delete(remaining, payload)
+	}
 }

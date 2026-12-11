@@ -1,5 +1,4 @@
-// Package identityrelay is an isolated TCP proof of the node-to-node identity
-// boundary. It is not registered in the production node or its configuration.
+// Package identityrelay implements the authenticated node-to-node connection.
 package identityrelay
 
 import (
@@ -43,6 +42,10 @@ func (c *bufferedConn) CloseWrite() error {
 }
 
 func (c Client) Dial(ctx context.Context, userID uint64, target string) (net.Conn, error) {
+	return c.dial(ctx, userID, target, false)
+}
+
+func (c Client) dial(ctx context.Context, userID uint64, target string, packet bool) (net.Conn, error) {
 	if userID == 0 || !validTarget(target) {
 		return nil, errors.New("invalid relay identity or target")
 	}
@@ -65,6 +68,10 @@ func (c Client) Dial(ctx context.Context, userID uint64, target string) (net.Con
 	}
 	stop := context.AfterFunc(hctx, func() { conn.Close() })
 	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Host: target}, Host: target, Header: make(http.Header)}
+	if packet {
+		// A TCP-only peer must reject this rather than open a TCP destination.
+		req.Method, req.URL.Path = packetMethod, "/"
+	}
 	req.Header.Set(userHeader, strconv.FormatUint(userID, 10))
 	if err = req.Write(conn); err != nil {
 		stop()
@@ -99,10 +106,11 @@ type Usage struct {
 // injected so the lab cannot become a public proxy; a production caller must
 // enforce its destination policy at DNS resolution and on the resolved address.
 type Server struct {
-	Authorize  func(context.Context, Peer, uint64, string) (revoked <-chan struct{}, allowed bool)
-	DialTarget func(context.Context, string) (net.Conn, error)
-	Record     func(Usage)
-	Count      func(up, down int64)
+	Authorize        func(context.Context, Peer, uint64, string) (revoked <-chan struct{}, allowed bool)
+	DialTarget       func(context.Context, string) (net.Conn, error)
+	DialPacketTarget func(context.Context, string) (net.Conn, error)
+	Record           func(Usage)
+	Count            func(up, down int64)
 }
 
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -111,7 +119,8 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "relay unavailable", http.StatusForbidden)
 		return
 	}
-	if r.Method != http.MethodConnect || r.ProtoMajor != 1 || r.ContentLength != 0 || !validTarget(r.Host) {
+	packet := r.Method == packetMethod && r.URL.Path == "/" && r.URL.RawQuery == ""
+	if (!packet && r.Method != http.MethodConnect) || r.ProtoMajor != 1 || r.ContentLength != 0 || !validTarget(r.Host) {
 		http.Error(w, "invalid relay request", http.StatusBadRequest)
 		return
 	}
@@ -133,7 +142,15 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	dialCtx, cancel := context.WithTimeout(r.Context(), handshakeTimeout)
 	defer cancel()
-	dst, err := s.DialTarget(dialCtx, r.Host)
+	dial := s.DialTarget
+	if packet {
+		dial = s.DialPacketTarget
+		if dial == nil {
+			http.Error(w, "packet relay unavailable", http.StatusNotImplemented)
+			return
+		}
+	}
+	dst, err := dial(dialCtx, r.Host)
 	if err != nil {
 		http.Error(w, "target unavailable", http.StatusBadGateway)
 		return
@@ -170,6 +187,11 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = src.SetDeadline(time.Time{})
+	if packet {
+		up, down := s.copyPackets(src, rw.Reader, dst)
+		s.Record(Usage{UserID: uid, Peer: peer, Up: up, Down: down})
+		return
+	}
 	upCh := make(chan int64, 1)
 	go func() {
 		n, e := io.Copy(meteredWriter{dst, func(n int64) {

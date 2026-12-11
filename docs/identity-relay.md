@@ -1,4 +1,4 @@
-# Original-user relay (TCP)
+# Original-user relay
 
 The admin action **转发到节点（保留用户）** is only for explicitly provisioned pairs
 of operator-controlled nodes. It does not change existing dedicated-account
@@ -53,24 +53,28 @@ against the node's actual machine. Open no new public listener.
 - The source uses its existing counters, device gate and bandwidth limiter.
   Exit relay bytes enter the separate machine-authorized cumulative stats
   endpoint; normal direct usage keeps the original deduction path.
-- Only TCP is implemented. UDP/XUDP matched to this action is rejected, not
-  silently sent through another exit. DNS targets are resolved at the exit;
-  private/special addresses are rejected and the already-validated address is dialed.
-- TCP is not a guarantee of every inbound protocol: VLESS and Trojan have test
-  coverage on the pinned sing-box and Xray builds. Other protocols need their
-  own checks. Remote machine authorization, actual packet behavior and latency,
-  and MySQL billing should be accepted in a dedicated environment before rollout.
+- Matched TCP and UDP packets go through the chosen exit. A UDP flow is bound
+  to the routed destination rather than silently forwarding packets addressed
+  to another destination. UDP frames share the existing mutually authenticated
+  TLS transport, preserve individual datagrams, and can experience TCP
+  head-of-line delay. Both node ends must be updated; a TCP-only peer explicitly
+  rejects UDP instead of falling back to either TCP or a different exit.
+- DNS targets are resolved at the exit. Private/special addresses are rejected
+  and the already-validated address is dialed. A disconnected or unauthorized
+  relay does not become direct traffic.
+- Remote machine authorization, performance on the actual private link, and
+  MySQL accounting must be accepted in an isolated environment before rollout.
 
 ## Verified inlet protocols
 
-The private relay forwards TCP payloads independently of the client's
+The private relay passes the payload independently of the client's
 authenticated ingress protocol. The real-client loopback tests cover:
 
-| Core | Ingress protocols exercised with TCP payloads |
-| --- | --- |
-| sing-box (with `with_quic`) | VLESS, Trojan, VMess, Shadowsocks (AES-128-GCM), SOCKS, HTTP, AnyTLS, Mieru (TCP transport), Hysteria 1/2, TUIC, Naive (TLS HTTP/1.1) |
-| Xray | VLESS, Trojan, VMess, Shadowsocks (AES-128-GCM), Hysteria 2 |
+| Core | TCP ingress protocols | UDP data verified |
+| --- | --- | --- |
+| sing-box (`with_quic`) | VLESS, Trojan, VMess, Shadowsocks (AES-128-GCM), SOCKS, HTTP, AnyTLS, Mieru (TCP transport), Hysteria 1/2, TUIC, Naive (TLS HTTP/1.1) | All listed except HTTP; includes VLESS XUDP and AnyTLS/Naive UDP over TCP |
+| Xray | VLESS, Trojan, VMess, Shadowsocks (AES-128-GCM), Hysteria 2 | All five; also VLESS with explicit XUDP multiplexing |
 
-Hysteria or TUIC ingress over QUIC in these tests does **not** mean the relay
-carries UDP payloads. UDP/XUDP delivery and additional protocol transport or
-cipher combinations are not certified by this matrix.
+This matrix is not a certification of every cipher, transport, or client
+version. Tests verify exact payload bytes and the original user's identity at
+the source and the separate exit counter, not WAN performance.

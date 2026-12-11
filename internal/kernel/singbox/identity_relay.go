@@ -28,28 +28,48 @@ func newIdentityOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLog
 	}
 	// Keep the route present and fail each matched connection if the local
 	// trust config is unavailable. Do not fall back to the default outbound.
-	return &identityOutbound{Adapter: outbound.NewAdapter(identityrelay.Protocol, tag, []string{"tcp"}, nil),
+	return &identityOutbound{Adapter: outbound.NewAdapter(identityrelay.Protocol, tag, []string{"tcp", "udp"}, nil),
 		relay: r, exit: options.ExitNodeID}, nil
 }
 func (o *identityOutbound) DialContext(ctx context.Context, network string, target addr.Socksaddr) (net.Conn, error) {
-	md := adapter.ContextFrom(ctx)
-	if md == nil || md.User == "" || network != "tcp" {
-		return nil, errors.New("relay requires an authenticated TCP connection")
+	if network == "udp" {
+		return o.dialPacket(ctx, target)
 	}
-	uid := o.relay.UserID(o.authenticatedUserKey(*md))
+	if network != "tcp" {
+		return nil, errors.New("unsupported relay network")
+	}
+	ctx, uid := o.relayAuthorization(ctx)
 	if uid == 0 {
 		return nil, errors.New("relay user not eligible")
 	}
+	return o.relay.Dial(ctx, o.exit, uid, target.String())
+}
+
+func (o *identityOutbound) ListenPacket(ctx context.Context, target addr.Socksaddr) (net.PacketConn, error) {
+	return o.dialPacket(ctx, target)
+}
+
+func (o *identityOutbound) dialPacket(ctx context.Context, target addr.Socksaddr) (identityrelay.PacketTunnel, error) {
+	ctx, uid := o.relayAuthorization(ctx)
+	if uid == 0 {
+		return nil, errors.New("relay user not eligible")
+	}
+	return o.relay.DialPacket(ctx, o.exit, uid, target.String())
+}
+
+func (o *identityOutbound) relayAuthorization(ctx context.Context) (context.Context, uint64) {
+	md := adapter.ContextFrom(ctx)
+	if md == nil || md.User == "" {
+		return ctx, 0
+	}
+	uid := o.relay.UserID(o.authenticatedUserKey(*md))
 	if md.InboundType == "naive" {
 		// HTTP/1 CONNECT hijacks the socket and returns from ServeHTTP.
 		// The request context then ends even though the managed tunnel lives on.
 		// Close and user-lease revocation still terminate the relay connection.
 		ctx = context.WithoutCancel(ctx)
 	}
-	return o.relay.Dial(ctx, o.exit, uid, target.String())
-}
-func (*identityOutbound) ListenPacket(context.Context, addr.Socksaddr) (net.PacketConn, error) {
-	return nil, errors.New("identity relay does not support UDP")
+	return ctx, uid
 }
 
 // Only the verified Naive inbound legitimately supplies decimal user IDs.

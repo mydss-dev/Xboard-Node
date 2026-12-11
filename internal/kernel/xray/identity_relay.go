@@ -3,6 +3,7 @@ package xray
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -80,8 +81,8 @@ func fmtSetting(value any) string {
 func (h *identityOutbound) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
 	in := session.InboundFromContext(ctx)
 	out := session.OutboundsFromContext(ctx)
-	if in == nil || in.User == nil || len(out) == 0 || out[len(out)-1].Target.Network != xnet.Network_TCP {
-		return errors.New("relay requires an authenticated TCP connection")
+	if in == nil || in.User == nil || len(out) == 0 {
+		return errors.New("relay requires an authenticated connection")
 	}
 	user, ok := strings.CutPrefix(in.User.Email, "user@")
 	id, err := strconv.ParseUint(user, 10, 64)
@@ -89,7 +90,14 @@ func (h *identityOutbound) Process(ctx context.Context, link *transport.Link, _ 
 		return errors.New("relay user not eligible")
 	}
 	target := out[len(out)-1].Target
-	c, err := h.relay.Dial(ctx, h.exit, id, net.JoinHostPort(target.Address.String(), strconv.Itoa(int(target.Port))))
+	addr := net.JoinHostPort(target.Address.String(), strconv.Itoa(int(target.Port)))
+	if target.Network == xnet.Network_UDP {
+		return h.processPacket(ctx, link, id, addr, target)
+	}
+	if target.Network != xnet.Network_TCP {
+		return errors.New("unsupported relay network")
+	}
+	c, err := h.relay.Dial(ctx, h.exit, id, addr)
 	if err != nil {
 		return err
 	}
@@ -107,4 +115,62 @@ func (h *identityOutbound) Process(ctx context.Context, link *transport.Link, _ 
 	common.Interrupt(link.Reader)
 	<-done
 	return err
+}
+
+func (h *identityOutbound) processPacket(ctx context.Context, link *transport.Link, id uint64, addr string, target xnet.Destination) error {
+	c, err := h.relay.DialPacket(ctx, h.exit, id, addr)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	upDone := make(chan error, 1)
+	go func() {
+		err := relayPacketsToExit(c, link.Reader, addr)
+		_ = c.Close()
+		upDone <- err
+	}()
+	var downErr error
+	payload := make([]byte, identityrelay.MaxPacketSize)
+	for {
+		n, err := c.Read(payload)
+		if err != nil {
+			downErr = err
+			break
+		}
+		// The packet writer may transfer ownership asynchronously.
+		packet := buf.FromBytes(append([]byte(nil), payload[:n]...))
+		packet.UDP = &target
+		if err = link.Writer.WriteMultiBuffer(buf.MultiBuffer{packet}); err != nil {
+			downErr = err
+			break
+		}
+	}
+	_ = c.Close()
+	common.Interrupt(link.Reader)
+	if e := <-upDone; e != nil && !errors.Is(e, io.EOF) {
+		return e
+	}
+	return downErr
+}
+func relayPacketsToExit(c net.Conn, r buf.Reader, addr string) error {
+	for {
+		mb, err := r.ReadMultiBuffer()
+		for _, b := range mb {
+			if b.UDP != nil && b.UDP.Address != nil && b.UDP.Port != 0 {
+				dest := net.JoinHostPort(b.UDP.Address.String(), strconv.Itoa(int(b.UDP.Port)))
+				if !identityrelay.SamePacketTarget(addr, dest) {
+					buf.ReleaseMulti(mb)
+					return errors.New("relay UDP flow target changed")
+				}
+			}
+			if _, e := c.Write(b.Bytes()); e != nil {
+				buf.ReleaseMulti(mb)
+				return e
+			}
+		}
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			return err
+		}
+	}
 }
