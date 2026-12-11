@@ -26,6 +26,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
+	"github.com/cedar2025/xboard-node/internal/panel"
 	"github.com/cedar2025/xboard-node/internal/tracker"
 )
 
@@ -170,6 +171,27 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	}
 }
 
+func keepRelayCertificate(ctx context.Context, relay *identityrelay.Runtime, issue func(context.Context, string) (string, error)) {
+	ticker := time.NewTicker(10 * time.Minute)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		call, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := relay.EnrollIfDue(call, issue)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			nlog.Core().Warn("relay certificate enrollment will retry; active certificate not replaced", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
 func (s *Service) Run(ctx context.Context) error {
 	if file := s.cfg.Kernel.IdentityRelayFile; file != "" {
 		var relay *identityrelay.Runtime
@@ -193,6 +215,9 @@ func (s *Service) Run(ctx context.Context) error {
 			consumer.SetIdentityRelay(relay)
 			defer relay.Close()
 			go s.refreshRelayUsers(ctx)
+			if relay.ManagedCertificate() {
+				go keepRelayCertificate(ctx, relay, panel.NewClient(s.cfg.Panel).IssueRelayCertificate)
+			}
 			go func() {
 				if err := relay.Serve(); err != nil {
 					nlog.Core().Error("identity relay listener exited", "error", err)
@@ -783,8 +808,9 @@ func (s *Service) updateRelayUsers(users []model.UserSpec) {
 // Only configured exits poll this independent authorization. Failure revokes
 // relay-only access without changing ordinary ingress or its user list.
 func (s *Service) refreshRelayUsers(ctx context.Context) {
-	listening, _ := s.relay.Readiness()
-	if !listening {
+	// A managed exit can start its listener before getting its first
+	// certificate. Keep this worker alive until enrollment makes it ready.
+	if !s.relay.HasListener() {
 		return
 	}
 	source, ok := s.source.(interface {
@@ -794,6 +820,10 @@ func (s *Service) refreshRelayUsers(ctx context.Context) {
 		return
 	}
 	refresh := func() {
+		listening, _ := s.relay.Readiness()
+		if !listening {
+			return
+		}
 		users, err := source.RelayUsers(ctx)
 		if err != nil {
 			nlog.Core().Warn("identity relay authorization unavailable", "error", err)
@@ -814,17 +844,17 @@ func (s *Service) refreshRelayUsers(ctx context.Context) {
 	}
 }
 func (s *Service) reportRelayUsage() {
-	id, up, down := s.relay.Usage()
-	if id == "" || (up == 0 && down == 0) {
+	id, users := s.relay.Usage()
+	if id == "" || len(users) == 0 {
 		return
 	}
 	reporter, ok := s.sink.(interface {
-		ReportRelayUsage(string, int64, int64) error
+		ReportRelayUsage(string, map[uint64][2]int64) error
 	})
 	if !ok {
 		return
 	}
-	if err := reporter.ReportRelayUsage(id, up, down); err != nil {
+	if err := reporter.ReportRelayUsage(id, users); err != nil {
 		nlog.Core().Warn("identity relay statistics report failed", "error", err)
 	}
 }
@@ -1132,7 +1162,7 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	m := make(map[string]interface{})
 	if s.relay != nil {
 		listening, targets := s.relay.Readiness()
-		m["identity_relay"] = map[string]any{"listener": listening, "targets": targets}
+		m["identity_relay"] = map[string]any{"listener": listening, "targets": targets, "link_checks": s.relay.LinkChecks()}
 	}
 	online := s.tracker.CurrentOnline()
 

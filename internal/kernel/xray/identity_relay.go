@@ -24,36 +24,45 @@ import (
 func (x *Xray) SetIdentityRelay(r *identityrelay.Runtime) { x.relay = r }
 
 type identityOutbound struct {
-	relay *identityrelay.Runtime
-	exit  int
+	relay       *identityrelay.Runtime
+	exit        int
+	connectPort uint16
 }
 
 func init() {
 	// Xray needs a typed proxy config. This private adapter uses an integer
 	// wrapper, not a second wire protocol. The TLS runtime is in core context.
-	common.Must(common.RegisterConfig((*wrapperspb.UInt32Value)(nil), func(ctx context.Context, raw interface{}) (interface{}, error) {
-		exit := raw.(*wrapperspb.UInt32Value).Value
-		if exit == 0 {
+	common.Must(common.RegisterConfig((*wrapperspb.UInt64Value)(nil), func(ctx context.Context, raw interface{}) (interface{}, error) {
+		encoded := raw.(*wrapperspb.UInt64Value).Value
+		exit := encoded >> 16
+		if exit == 0 || exit > uint64(^uint32(0)) {
 			return nil, errors.New("relay outbound missing exit node")
 		}
-		return &identityOutbound{relay: identityrelay.FromContext(ctx), exit: int(exit)}, nil
+		return &identityOutbound{relay: identityrelay.FromContext(ctx), exit: int(exit), connectPort: uint16(encoded)}, nil
 	}))
 }
 
 func selectIdentityOutbounds(pb *core.Config, nc *model.NodeSpec) error {
-	tags := make(map[string]uint32)
+	tags := make(map[string]uint64)
 	for _, ob := range nc.CustomOutbounds {
 		if ob.Protocol == identityrelay.Protocol {
 			id, err := strconv.ParseUint(fmtSetting(ob.Settings["exit_node_id"]), 10, 32)
 			if err != nil || id == 0 {
 				return errors.New("invalid identity relay exit node")
 			}
-			tags[ob.Tag] = uint32(id)
+			var port uint64
+			if raw, present := ob.Settings["connect_port"]; present {
+				port, err = strconv.ParseUint(fmtSetting(raw), 10, 16)
+				if err != nil || port == 0 {
+					return errors.New("invalid identity relay connect port")
+				}
+			}
+			tags[ob.Tag] = (id << 16) | port
 		}
 	}
 	for _, ob := range pb.Outbound {
 		if id, ok := tags[ob.Tag]; ok {
-			ob.ProxySettings = serial.ToTypedMessage(wrapperspb.UInt32(id))
+			ob.ProxySettings = serial.ToTypedMessage(wrapperspb.UInt64(id))
 			delete(tags, ob.Tag)
 		}
 	}
@@ -97,7 +106,7 @@ func (h *identityOutbound) Process(ctx context.Context, link *transport.Link, _ 
 	if target.Network != xnet.Network_TCP {
 		return errors.New("unsupported relay network")
 	}
-	c, err := h.relay.Dial(ctx, h.exit, id, addr)
+	c, err := h.relay.Dial(ctx, h.exit, id, addr, h.connectPort)
 	if err != nil {
 		return err
 	}
@@ -118,7 +127,7 @@ func (h *identityOutbound) Process(ctx context.Context, link *transport.Link, _ 
 }
 
 func (h *identityOutbound) processPacket(ctx context.Context, link *transport.Link, id uint64, addr string, target xnet.Destination) error {
-	c, err := h.relay.DialPacket(ctx, h.exit, id, addr)
+	c, err := h.relay.DialPacket(ctx, h.exit, id, addr, h.connectPort)
 	if err != nil {
 		return err
 	}

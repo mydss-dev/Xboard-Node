@@ -17,8 +17,9 @@ func (s *SingBox) SetIdentityRelay(r *identityrelay.Runtime) { s.relay = r }
 
 type identityOutbound struct {
 	outbound.Adapter
-	relay *identityrelay.Runtime
-	exit  int
+	relay       *identityrelay.Runtime
+	exit        int
+	connectPort uint16
 }
 
 func newIdentityOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, options identityrelay.Options) (adapter.Outbound, error) {
@@ -29,7 +30,7 @@ func newIdentityOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLog
 	// Keep the route present and fail each matched connection if the local
 	// trust config is unavailable. Do not fall back to the default outbound.
 	return &identityOutbound{Adapter: outbound.NewAdapter(identityrelay.Protocol, tag, []string{"tcp", "udp"}, nil),
-		relay: r, exit: options.ExitNodeID}, nil
+		relay: r, exit: options.ExitNodeID, connectPort: options.ConnectPort}, nil
 }
 func (o *identityOutbound) DialContext(ctx context.Context, network string, target addr.Socksaddr) (net.Conn, error) {
 	if network == "udp" {
@@ -42,7 +43,7 @@ func (o *identityOutbound) DialContext(ctx context.Context, network string, targ
 	if uid == 0 {
 		return nil, errors.New("relay user not eligible")
 	}
-	return o.relay.Dial(ctx, o.exit, uid, target.String())
+	return o.relay.Dial(ctx, o.exit, uid, target.String(), o.connectPort)
 }
 
 func (o *identityOutbound) ListenPacket(ctx context.Context, target addr.Socksaddr) (net.PacketConn, error) {
@@ -54,7 +55,7 @@ func (o *identityOutbound) dialPacket(ctx context.Context, target addr.Socksaddr
 	if uid == 0 {
 		return nil, errors.New("relay user not eligible")
 	}
-	return o.relay.DialPacket(ctx, o.exit, uid, target.String())
+	return o.relay.DialPacket(ctx, o.exit, uid, target.String(), o.connectPort)
 }
 
 func (o *identityOutbound) relayAuthorization(ctx context.Context) (context.Context, uint64) {

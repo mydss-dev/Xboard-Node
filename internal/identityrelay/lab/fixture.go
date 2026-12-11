@@ -249,7 +249,7 @@ func Probe(t *testing.T, port int, target string) {
 
 // SourceRuntime uses the production configuration loader and adapter. The
 // lab exit still uses the loopback-only destination dialer above.
-func (f Fixture) SourceRuntime(t *testing.T, exit int, users map[uint64]string) *identityrelay.Runtime {
+func (f Fixture) SourceRuntime(t *testing.T, exit int, users map[uint64]string, endpointOverride ...string) *identityrelay.Runtime {
 	t.Helper()
 	path := t.TempDir()
 	c := f.Client.TLS.Certificates[0]
@@ -264,9 +264,13 @@ func (f Fixture) SourceRuntime(t *testing.T, exit int, users map[uint64]string) 
 			t.Fatal(e)
 		}
 	}
+	endpoint := f.Client.Address
+	if len(endpointOverride) != 0 {
+		endpoint = endpointOverride[0]
+	}
 	profile := map[int]any{1: map[string]any{
 		"certificate": filepath.Join(path, "client.pem"), "key": filepath.Join(path, "key.pem"), "ca": filepath.Join(path, "ca.pem"),
-		"targets": map[int]any{exit: map[string]string{"address": f.Client.Address, "server_name": "relay.test"}},
+		"targets": map[int]any{exit: map[string]string{"address": endpoint, "server_name": "relay.test"}},
 	}}
 	data, e := json.Marshal(profile)
 	if e != nil {

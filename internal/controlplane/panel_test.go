@@ -93,3 +93,29 @@ func TestTranslateWSEventRejectsUnsupportedProtocolForKernel(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestTranslateManagedRelayExternalPort(t *testing.T) {
+	for _, k := range []string{"singbox", "xray"} {
+		for _, tc := range []struct {
+			name     string
+			settings map[string]any
+			ok       bool
+		}{
+			{"external port", map[string]any{"exit_node_id": float64(24), "connect_port": float64(18443)}, true},
+			{"invalid port", map[string]any{"exit_node_id": float64(24), "connect_port": float64(65536)}, false},
+			{"credentials out of scope", map[string]any{"exit_node_id": float64(24), "connect_port": float64(18443), "uuid": "ignored"}, false},
+		} {
+			t.Run(k+"/"+tc.name, func(t *testing.T) {
+				out, err := TranslateWSEvent(panelapi.WSEvent{Type: panelapi.WSEventSyncConfig, Config: &panelapi.NodeConfig{
+					Protocol: "shadowsocks", ServerPort: 8388, CustomOutbounds: []panelapi.OutboundConfig{{Tag: "xboard-relay-24", Protocol: "identity-relay", Settings: tc.settings}},
+				}}, config.KernelConfig{Type: k})
+				if (err == nil) != tc.ok {
+					t.Fatalf("unexpected translation: %v", err)
+				}
+				if tc.ok && out.Config.CustomOutbounds[0].Settings["connect_port"] != float64(18443) {
+					t.Fatalf("external port lost in translation")
+				}
+			})
+		}
+	}
+}

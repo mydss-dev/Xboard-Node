@@ -66,7 +66,7 @@ func TestIdentityRelayLabRealInboundProtocols(t *testing.T) {
 		{ID: 202, UUID: "af301bab-a40b-4f90-83d7-d5ff31ef5ee0"},
 	}
 	keys := map[uint64]string{101: users[0].UUID, 202: users[1].UUID}
-	relayRuntime := f.SourceRuntime(t, 24, keys)
+	relayRuntime := f.SourceRuntime(t, 24, keys, "127.0.0.1:1")
 	tracker := NewConnTracker(0)
 	tracker.SetUserMap(map[string]int{users[0].UUID: 101, users[1].UUID: 202})
 	protocols := append([]string{"vless", "trojan", "vmess", "shadowsocks", "socks", "http", "anytls", "mieru"}, relayLabQUICProtocols...)
@@ -98,7 +98,7 @@ func TestIdentityRelayLabRealInboundProtocols(t *testing.T) {
 	serverCtx := box.Context(identityrelay.WithRuntime(context.Background(), relayRuntime), include.InboundRegistry(), reg, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry())
 	server := startIdentityLabBox(t, serverCtx, M{
 		"log": M{"disabled": true}, "inbounds": inbounds,
-		"outbounds": []M{{"type": "direct", "tag": "direct"}, {"type": identityrelay.Protocol, "tag": "relay", "exit_node_id": 24}},
+		"outbounds": []M{{"type": "direct", "tag": "direct"}, {"type": identityrelay.Protocol, "tag": "relay", "exit_node_id": 24, "connect_port": lab.PortOf(t, f.Client.Address)}},
 		"route":     M{"rules": []M{{"port": []int{lab.PortOf(t, f.Origin), lab.PortOf(t, f.PacketOrigin)}, "action": "route", "outbound": "relay"}}, "final": "direct"},
 	})
 	server.Router().AppendTracker(tracker)

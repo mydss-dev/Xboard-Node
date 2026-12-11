@@ -27,8 +27,10 @@ func TestIdentityRelayEndpointsKeepAuthorizationAndUsageSeparate(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/v2/server/relay-users":
 			fmt.Fprint(w, `{"sources":{"23":[101]}}`)
-		case "/api/v2/server/relay-usage":
-			if body["session_id"] != "b25abd0b-268c-4c32-973e-1143c607711d" || body["up"] != float64(100) || body["down"] != float64(20) || body["traffic"] != nil {
+		case "/api/v2/server/relay-user-usage":
+			users, _ := body["users"].(map[string]any)
+			pair, _ := users["101"].([]any)
+			if body["session_id"] != "b25abd0b-268c-4c32-973e-1143c607711d" || len(pair) != 2 || pair[0] != float64(100) || pair[1] != float64(20) || body["traffic"] != nil {
 				t.Error("relay usage did not use independent cumulative counters")
 			}
 			fmt.Fprint(w, `{"data":true}`)
@@ -43,7 +45,7 @@ func TestIdentityRelayEndpointsKeepAuthorizationAndUsageSeparate(t *testing.T) {
 	if err != nil || len(allowed[23]) != 1 || allowed[23][0] != 101 {
 		t.Fatalf("unexpected authorization response: %v %v", allowed, err)
 	}
-	if err = c.ReportRelayUsage("b25abd0b-268c-4c32-973e-1143c607711d", 100, 20); err != nil {
+	if err = c.ReportRelayUsage("b25abd0b-268c-4c32-973e-1143c607711d", map[uint64][2]int64{101: {100, 20}}); err != nil {
 		t.Fatal(err)
 	}
 	if len(seen) != 2 {

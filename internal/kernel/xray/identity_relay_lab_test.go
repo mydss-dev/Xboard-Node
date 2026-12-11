@@ -26,7 +26,7 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 	directTarget := lab.Echo(t)
 	users := []model.UserSpec{{ID: 101, UUID: "5593ccbf-d7c5-438d-93b4-89a8318a3a03"}, {ID: 202, UUID: "af301bab-a40b-4f90-83d7-d5ff31ef5ee0"}}
 	keys := map[uint64]string{101: users[0].UUID, 202: users[1].UUID}
-	relayRuntime := f.SourceRuntime(t, 24, keys)
+	relayRuntime := f.SourceRuntime(t, 24, keys, "127.0.0.1:1")
 	ports := []int{lab.Port(t), lab.Port(t), lab.Port(t), lab.Port(t), lab.Port(t)}
 	inbounds := []M{}
 	for i, proto := range []string{"vless", "trojan", "vmess", "shadowsocks", "hysteria"} {
@@ -49,7 +49,7 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 		"outbounds": []M{{"protocol": "freedom", "tag": "direct"}, {"protocol": "freedom", "tag": "relay"}},
 		"routing":   M{"rules": []M{{"type": "field", "port": fmt.Sprintf("%d,%d", lab.PortOf(t, f.Origin), lab.PortOf(t, f.PacketOrigin)), "outboundTag": "relay"}}},
 	}
-	node := startIdentityLabXray(t, serverConfig, relayRuntime)
+	node := startIdentityLabXray(t, serverConfig, relayRuntime, lab.PortOf(t, f.Client.Address))
 	k := &Xray{instance: node, users: users, cumTraffic: map[int][2]int64{}}
 	base := map[int]int64{}
 	for i, proto := range []string{"vless", "trojan", "vmess", "shadowsocks", "hysteria"} {
@@ -174,7 +174,7 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 	})
 
 }
-func startIdentityLabXray(t *testing.T, v M, relay *identityrelay.Runtime) *core.Instance {
+func startIdentityLabXray(t *testing.T, v M, relay *identityrelay.Runtime, port ...int) *core.Instance {
 	t.Helper()
 	raw, e := json.Marshal(v)
 	if e != nil {
@@ -185,7 +185,7 @@ func startIdentityLabXray(t *testing.T, v M, relay *identityrelay.Runtime) *core
 		t.Fatal(e)
 	}
 	if relay != nil {
-		spec := &model.NodeSpec{CustomOutbounds: []model.OutboundConfig{{Tag: "relay", Protocol: identityrelay.Protocol, Settings: M{"exit_node_id": 24}}}}
+		spec := &model.NodeSpec{CustomOutbounds: []model.OutboundConfig{{Tag: "relay", Protocol: identityrelay.Protocol, Settings: M{"exit_node_id": 24, "connect_port": port[0]}}}}
 		if e = selectIdentityOutbounds(pb, spec); e != nil {
 			t.Fatal(e)
 		}

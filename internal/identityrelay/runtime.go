@@ -3,6 +3,7 @@ package identityrelay
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
@@ -14,7 +15,9 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 )
@@ -22,7 +25,8 @@ import (
 const Protocol = "identity-relay"
 
 type Options struct {
-	ExitNodeID int `json:"exit_node_id"`
+	ExitNodeID  int    `json:"exit_node_id"`
+	ConnectPort uint16 `json:"connect_port,omitempty"`
 }
 
 type runtimeKey struct{}
@@ -42,12 +46,14 @@ type endpoint struct {
 }
 
 type nodeOptions struct {
-	Certificate string           `json:"certificate"`
-	Key         string           `json:"key"`
-	CA          string           `json:"ca"`
-	Targets     map[int]endpoint `json:"targets"`
-	Listen      string           `json:"listen"`
-	Peers       map[string]int   `json:"peers"`
+	ManagedCertificate bool             `json:"managed_certificate,omitempty"`
+	Certificate        string           `json:"certificate"`
+	Key                string           `json:"key"`
+	CA                 string           `json:"ca"`
+	Targets            map[int]endpoint `json:"targets"`
+	Listen             string           `json:"listen"`
+	PublicListener     bool             `json:"public_listener"`
+	Peers              map[string]int   `json:"peers"`
 }
 
 type userLease struct {
@@ -58,18 +64,21 @@ type userLease struct {
 // Runtime is local to one node. Panel configuration selects an exit ID, but
 // never supplies the relay certificates, peer trust, or arbitrary dial address.
 type Runtime struct {
-	mu       sync.RWMutex
-	byID     map[uint64]userLease
-	incoming map[int]map[uint64]chan struct{}
-	byKey    map[string]uint64
-	clients  map[int]Client
-	peers    map[Peer]int
-	listener net.Listener
-	server   *http.Server
-	session  string
-	up, down atomic.Int64
-	closed   bool
-	active   sync.WaitGroup
+	renewal     *managedCertificatePaths
+	linkChecks  map[int]LinkCheck
+	certificate liveCertificate
+	mu          sync.RWMutex
+	byID        map[uint64]userLease
+	incoming    map[int]map[uint64]chan struct{}
+	byKey       map[string]uint64
+	clients     map[int]Client
+	peers       map[Peer]int
+	listener    net.Listener
+	server      *http.Server
+	session     string
+	userUsage   sync.Map // uint64 -> *relayUserMeter
+	closed      bool
+	active      sync.WaitGroup
 }
 
 func Load(path string, nodeID int) (*Runtime, error) {
@@ -95,9 +104,13 @@ func Load(path string, nodeID int) (*Runtime, error) {
 	if len(o.Targets) == 0 && o.Listen == "" {
 		return nil, errors.New("relay node requires a target or a listener")
 	}
-	cert, err := tls.LoadX509KeyPair(o.Certificate, o.Key)
-	if err != nil {
-		return nil, fmt.Errorf("load relay key pair: %w", err)
+	var cert *tls.Certificate
+	if !o.ManagedCertificate {
+		pair, err := tls.LoadX509KeyPair(o.Certificate, o.Key)
+		if err != nil {
+			return nil, fmt.Errorf("load relay key pair: %w", err)
+		}
+		cert = &pair
 	}
 	pem, err := os.ReadFile(o.CA)
 	if err != nil {
@@ -108,12 +121,26 @@ func Load(path string, nodeID int) (*Runtime, error) {
 		return nil, errors.New("invalid relay CA")
 	}
 	r := &Runtime{byID: map[uint64]userLease{}, byKey: map[string]uint64{}, incoming: map[int]map[uint64]chan struct{}{}, clients: map[int]Client{}, peers: map[Peer]int{}}
+	r.certificate.current.Store(cert)
+	r.certificate.roots = pool
+	r.certificate.client = len(o.Targets) > 0
+	r.certificate.server = o.Listen != ""
+	if o.ManagedCertificate {
+		if !filepath.IsAbs(o.Certificate) || !filepath.IsAbs(o.Key) || filepath.Clean(o.Certificate) == filepath.Clean(o.Key) ||
+			filepath.Clean(o.Certificate) == filepath.Clean(o.CA) || filepath.Clean(o.Key) == filepath.Clean(o.CA) {
+			return nil, fmt.Errorf("managed relay needs distinct absolute output paths")
+		}
+		r.renewal = &managedCertificatePaths{node: nodeID, cert: o.Certificate, key: o.Key}
+		// A missing, stale, or damaged leaf must not prevent normal ingress
+		// from starting, and must not report the relay as ready.
+		r.loadManagedCertificate()
+	}
 	for id, target := range o.Targets {
 		if id <= 0 || id == nodeID || !validTarget(target.Address) || target.ServerName == "" {
 			return nil, fmt.Errorf("invalid relay target %d", id)
 		}
 		r.clients[id] = Client{Address: target.Address, TLS: &tls.Config{
-			RootCAs: pool, ServerName: target.ServerName, Certificates: []tls.Certificate{cert},
+			RootCAs: pool, ServerName: target.ServerName, GetClientCertificate: r.certificate.forClient,
 		}}
 	}
 	if o.Listen == "" {
@@ -129,10 +156,8 @@ func Load(path string, nodeID int) (*Runtime, error) {
 	if len(r.peers) == 0 || !validTarget(o.Listen) {
 		return nil, errors.New("relay listener requires explicit address and peer identities")
 	}
-	host, _, _ := net.SplitHostPort(o.Listen)
-	ip, err := netip.ParseAddr(host)
-	if err != nil || ip.IsUnspecified() || !(ip.IsPrivate() || ip.IsLoopback()) {
-		return nil, errors.New("relay listener must bind to an explicit private or loopback IP")
+	if !validRelayBind(o.Listen, o.PublicListener) {
+		return nil, errors.New("relay listener must bind to an explicit local IP; public bindings require explicit opt-in")
 	}
 	l, err := net.Listen("tcp", o.Listen)
 	if err != nil {
@@ -155,11 +180,16 @@ func Load(path string, nodeID int) (*Runtime, error) {
 		DialPacketTarget: func(ctx context.Context, target string) (net.Conn, error) {
 			return dialPublicNetwork(ctx, "udp", target)
 		}, Record: func(Usage) {},
-		Count: func(up, down int64) { r.up.Add(up); r.down.Add(down) },
+		UserCounter: r.counterForUser,
 	}
 	r.server = &http.Server{
 		ReadHeaderTimeout: handshakeTimeout, MaxHeaderBytes: 2048,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, Certificates: []tls.Certificate{cert}, ClientCAs: pool, NextProtos: []string{"http/1.1"}},
+
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
+			GetCertificate: r.certificate.forServer, ClientCAs: pool, NextProtos: []string{"http/1.1"},
+			VerifyConnection: func(state tls.ConnectionState) error { return verifyRelayPeer(r.peers, state) },
+		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			r.mu.Lock()
 			if r.closed {
@@ -175,6 +205,33 @@ func Load(path string, nodeID int) (*Runtime, error) {
 	}
 
 	return r, nil
+}
+
+// A public mapping to a private bind needs no public-listener override.
+func validRelayBind(addr string, public bool) bool {
+	if !validTarget(addr) {
+		return false
+	}
+	host, _, _ := net.SplitHostPort(addr)
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.IsUnspecified() || ip.Zone() != "" {
+		return false
+	}
+	ip = ip.Unmap()
+	return ip.IsPrivate() || ip.IsLoopback() || (public && publicTarget(ip))
+}
+
+// Default TLS verification checks the CA and client-auth usage first. The
+// application must still authorize the specific source and subscriber.
+func verifyRelayPeer(peers map[Peer]int, state tls.ConnectionState) error {
+	if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
+		return errors.New("relay peer is not authenticated")
+	}
+	pin := Peer(sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo))
+	if peers[pin] < 1 {
+		return errors.New("relay peer is not configured")
+	}
+	return nil
 }
 
 func (r *Runtime) authorize(peer Peer, uid uint64) (<-chan struct{}, bool) {
@@ -315,19 +372,19 @@ func (r *Runtime) HasTarget(id int) bool {
 	return ok
 }
 
-func (r *Runtime) Dial(ctx context.Context, exit int, uid uint64, target string) (net.Conn, error) {
-	return r.dial(ctx, exit, uid, target, false)
+func (r *Runtime) Dial(ctx context.Context, exit int, uid uint64, target string, connectPort ...uint16) (net.Conn, error) {
+	return r.dial(ctx, exit, uid, target, false, connectPort...)
 }
 
-func (r *Runtime) DialPacket(ctx context.Context, exit int, uid uint64, target string) (PacketTunnel, error) {
-	conn, err := r.dial(ctx, exit, uid, target, true)
+func (r *Runtime) DialPacket(ctx context.Context, exit int, uid uint64, target string, connectPort ...uint16) (PacketTunnel, error) {
+	conn, err := r.dial(ctx, exit, uid, target, true, connectPort...)
 	if err != nil {
 		return nil, err
 	}
 	return wrapPackets(conn, target), nil
 }
 
-func (r *Runtime) dial(ctx context.Context, exit int, uid uint64, target string, packet bool) (net.Conn, error) {
+func (r *Runtime) dial(ctx context.Context, exit int, uid uint64, target string, packet bool, connectPort ...uint16) (net.Conn, error) {
 	if r == nil {
 		return nil, errors.New("relay not configured")
 	}
@@ -338,6 +395,15 @@ func (r *Runtime) dial(ctx context.Context, exit int, uid uint64, target string,
 	if !ok || !userOK {
 		return nil, errors.New("relay target or user is not authorized")
 	}
+	if len(connectPort) > 0 && connectPort[0] != 0 {
+		// The port comes from the panel's exit node setting. The host and
+		// certificate trust stay in the explicitly provisioned peer profile.
+		host, _, err := net.SplitHostPort(client.Address)
+		if err != nil {
+			return nil, err
+		}
+		client.Address = net.JoinHostPort(host, strconv.Itoa(int(connectPort[0])))
+	}
 	dialCtx, cancel := context.WithCancel(ctx)
 	stop := make(chan struct{})
 	go func() {
@@ -347,6 +413,7 @@ func (r *Runtime) dial(ctx context.Context, exit int, uid uint64, target string,
 		case <-stop:
 		}
 	}()
+	client.onHandshake = func(state string) { r.recordHandshake(exit, state) }
 	conn, err := client.dial(dialCtx, uid, target, packet)
 	if err != nil {
 		close(stop)
@@ -378,11 +445,36 @@ func (c *ownedRelayConn) CloseWrite() error {
 	return nil
 }
 
-func (r *Runtime) Usage() (string, int64, int64) {
-	if r == nil {
-		return "", 0, 0
+type relayUserMeter struct {
+	up, down atomic.Int64
+}
+
+func (r *Runtime) counterForUser(uid uint64) func(up, down int64) {
+	var meter *relayUserMeter
+	if v, ok := r.userUsage.Load(uid); ok {
+		meter = v.(*relayUserMeter)
+	} else {
+		v, _ := r.userUsage.LoadOrStore(uid, &relayUserMeter{})
+		meter = v.(*relayUserMeter)
 	}
-	return r.session, r.up.Load(), r.down.Load()
+	return func(up, down int64) { meter.up.Add(up); meter.down.Add(down) }
+}
+
+// Usage is cumulative per original subscriber, within one boot session.
+// Failed or ambiguous reports can be retried without recharging the exit leg.
+func (r *Runtime) Usage() (string, map[uint64][2]int64) {
+	if r == nil || r.session == "" {
+		return "", nil
+	}
+	sample := make(map[uint64][2]int64)
+	r.userUsage.Range(func(id, value any) bool {
+		m := value.(*relayUserMeter)
+		if totals := [2]int64{m.up.Load(), m.down.Load()}; totals != [2]int64{} {
+			sample[id.(uint64)] = totals
+		}
+		return true
+	})
+	return r.session, sample
 }
 
 var blockedV4 = []netip.Prefix{
@@ -443,6 +535,15 @@ func dialPublicNetwork(ctx context.Context, network string, target string) (net.
 	return nil, errors.New("relay has no reachable public destination")
 }
 
+func (r *Runtime) HasListener() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.listener != nil && !r.closed
+}
+
 func (r *Runtime) Readiness() (bool, []int) {
 	if r == nil {
 		return false, nil
@@ -450,6 +551,9 @@ func (r *Runtime) Readiness() (bool, []int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if r.closed {
+		return false, nil
+	}
+	if r.renewal != nil && !r.managedCertificateUsable() {
 		return false, nil
 	}
 	targets := make([]int, 0, len(r.clients))

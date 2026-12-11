@@ -48,8 +48,19 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 			return fmt.Errorf("custom_outbounds[%d].protocol is required", i)
 		}
 		if protocol == "identity-relay" {
-			if !strings.HasPrefix(tag, "xboard-relay-") || outbound.ProxyTag != "" || len(outbound.Settings) != 1 || !positiveNodeID(outbound.Settings["exit_node_id"]) {
+			if !strings.HasPrefix(tag, "xboard-relay-") || outbound.ProxyTag != "" || !positiveNodeID(outbound.Settings["exit_node_id"]) {
 				return fmt.Errorf("invalid managed identity relay outbound %q", tag)
+			}
+			for key, value := range outbound.Settings {
+				switch key {
+				case "exit_node_id":
+				case "connect_port":
+					if _, err := asPort(value); err != nil {
+						return fmt.Errorf("managed identity relay %q connect_port %w", tag, err)
+					}
+				default:
+					return fmt.Errorf("invalid setting %q in managed identity relay outbound %q", key, tag)
+				}
 			}
 		} else if kernelType != "" {
 			if _, ok := allowedProtocols[protocol]; !ok {

@@ -24,8 +24,9 @@ const (
 // Client accepts the ID recovered by the caller from authenticated ingress.
 // It must never be wired to a client-controlled request header.
 type Client struct {
-	Address string
-	TLS     *tls.Config
+	Address     string
+	TLS         *tls.Config
+	onHandshake func(string)
 }
 
 type bufferedConn struct {
@@ -49,7 +50,7 @@ func (c Client) dial(ctx context.Context, userID uint64, target string, packet b
 	if userID == 0 || !validTarget(target) {
 		return nil, errors.New("invalid relay identity or target")
 	}
-	if c.TLS == nil || c.TLS.InsecureSkipVerify || c.TLS.ServerName == "" || len(c.TLS.Certificates) == 0 {
+	if c.TLS == nil || c.TLS.InsecureSkipVerify || c.TLS.ServerName == "" || (len(c.TLS.Certificates) == 0 && c.TLS.GetClientCertificate == nil) {
 		return nil, errors.New("relay requires explicitly verified mutual TLS")
 	}
 	tc := c.TLS.Clone()
@@ -57,8 +58,20 @@ func (c Client) dial(ctx context.Context, userID uint64, target string, packet b
 	tc.NextProtos = []string{"http/1.1"}
 	hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	conn, err := (&tls.Dialer{Config: tc}).DialContext(hctx, "tcp", c.Address)
+	dialer := &net.Dialer{}
+	raw, err := dialer.DialContext(hctx, "tcp", c.Address)
 	if err != nil {
+		if c.onHandshake != nil && ctx.Err() == nil {
+			c.onHandshake("unreachable")
+		}
+		return nil, err
+	}
+	conn := tls.Client(raw, tc)
+	if err = conn.HandshakeContext(hctx); err != nil {
+		raw.Close()
+		if c.onHandshake != nil && ctx.Err() == nil {
+			c.onHandshake(handshakeError(err))
+		}
 		return nil, err
 	}
 	fail := func(e error) (net.Conn, error) { conn.Close(); return nil, e }
@@ -83,7 +96,15 @@ func (c Client) dial(ctx context.Context, userID uint64, target string, packet b
 		return fail(hctx.Err())
 	}
 	if err != nil {
+		if c.onHandshake != nil && ctx.Err() == nil {
+			c.onHandshake(handshakeError(err))
+		}
 		return fail(err)
+	}
+	// A peer can reject the client certificate after the local TLS 1.3
+	// handshake returns. An HTTP response confirms the peer accepted it.
+	if c.onHandshake != nil {
+		c.onHandshake("ok")
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fail(fmt.Errorf("relay rejected connection: HTTP %d", resp.StatusCode))
@@ -111,6 +132,7 @@ type Server struct {
 	DialPacketTarget func(context.Context, string) (net.Conn, error)
 	Record           func(Usage)
 	Count            func(up, down int64)
+	UserCounter      func(uid uint64) func(up, down int64)
 }
 
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -187,6 +209,9 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = src.SetDeadline(time.Time{})
+	if s.UserCounter != nil {
+		s.Count = s.UserCounter(uid)
+	}
 	if packet {
 		up, down := s.copyPackets(src, rw.Reader, dst)
 		s.Record(Usage{UserID: uid, Peer: peer, Up: up, Down: down})

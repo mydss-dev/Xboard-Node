@@ -482,11 +482,27 @@ func (c *Client) SnapshotMetrics() APIMetrics {
 	}
 }
 
-func (c *Client) ReportRelayUsage(id string, up, down int64) error {
+func (c *Client) ReportRelayUsage(id string, users map[uint64][2]int64) error {
 	if c.machineID <= 0 || c.nodeID <= 0 {
 		return fmt.Errorf("relay statistics require a machine-bound node")
 	}
-	return c.postJSON("/api/v2/server/relay-usage", map[string]any{"session_id": id, "up": up, "down": down})
+	batch := make(map[uint64][2]int64, 200)
+	send := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		return c.postJSON("/api/v2/server/relay-user-usage", map[string]any{"session_id": id, "users": batch})
+	}
+	for uid, pair := range users {
+		batch[uid] = pair
+		if len(batch) == 200 {
+			if err := send(); err != nil {
+				return err
+			}
+			clear(batch)
+		}
+	}
+	return send()
 }
 
 func (c *Client) GetRelayUsers(ctx context.Context) (map[int][]uint64, error) {

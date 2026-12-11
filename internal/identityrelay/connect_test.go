@@ -3,14 +3,21 @@ package identityrelay_test
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/identityrelay"
 	"github.com/cedar2025/xboard-node/internal/identityrelay/lab"
 )
 
@@ -137,5 +144,122 @@ func TestServerRejectsWireRequestWithoutClientCertificate(t *testing.T) {
 	case u := <-f.Usage:
 		t.Fatalf("unexpected usage: %+v", u)
 	default:
+	}
+}
+
+// The test's TCP forwarder stands in for an operator-controlled provider NAT.
+// It deliberately does not terminate TLS, so the real exit verifies the peer.
+func TestRuntimeBehindDifferentExternalPort(t *testing.T) {
+	f := lab.New(t)
+	dir := t.TempDir()
+	paths := map[string]string{}
+	for name, data := range map[string]string{"certificate": f.ServerPEM, "key": f.ServerKeyPEM, "ca": f.CAPEM} {
+		paths[name] = filepath.Join(dir, name+".pem")
+		if err := os.WriteFile(paths[name], []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pin := sha256.Sum256(f.Client.TLS.Certificates[0].Leaf.RawSubjectPublicKeyInfo)
+	internal := fmt.Sprintf("127.0.0.1:%d", lab.Port(t))
+	profile := map[int]any{24: map[string]any{"certificate": paths["certificate"], "key": paths["key"], "ca": paths["ca"],
+		"listen": internal, "peers": map[string]int{hex.EncodeToString(pin[:]): 23}}}
+	data, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "relay.json")
+	if err = os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := identityrelay.Load(file, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.Close)
+	go func() { _ = r.Serve() }()
+	outside, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { outside.Close() })
+	go func() {
+		for {
+			from, err := outside.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer from.Close()
+				to, err := net.DialTimeout("tcp", internal, time.Second)
+				if err != nil {
+					return
+				}
+				defer to.Close()
+				go func() { _, _ = io.Copy(to, from); to.Close() }()
+				_, _ = io.Copy(from, to)
+			}()
+		}
+	}()
+
+	for name, fixture := range map[string]identityrelay.Client{"authorized": f.Client, "wrong-peer": f.Other, "no-certificate": f.NoCert} {
+		t.Run(name, func(t *testing.T) {
+			transport := &http.Transport{TLSClientConfig: fixture.TLS.Clone()}
+			t.Cleanup(transport.CloseIdleConnections)
+			client := &http.Client{Transport: transport, Timeout: 2 * time.Second}
+			resp, err := client.Get("https://" + outside.Addr().String() + "/")
+			if resp != nil {
+				resp.Body.Close()
+			}
+			if name == "authorized" {
+				// GET is not a supported relay method. Reaching the app and
+				// getting 400 proves the mutual TLS handshake traversed NAT.
+				if err != nil || resp.StatusCode != http.StatusBadRequest {
+					t.Fatalf("authorized peer failed: %v %v", resp, err)
+				}
+			} else if err == nil {
+				t.Fatalf("unexpected TLS acceptance: %s", name)
+			}
+		})
+	}
+}
+
+func TestRuntimeReportsRealLinkChecksWithoutChangingRouting(t *testing.T) {
+	f := lab.New(t)
+	r := f.SourceRuntime(t, 24, map[uint64]string{101: "test-user"})
+	ctx := context.Background()
+	c, err := r.Dial(ctx, 24, 101, f.Origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	old := r.LinkChecks()[24]
+	if old.State != "ok" || old.LastSuccessAt == 0 {
+		t.Fatalf("accepted mTLS not observed: %+v", old)
+	}
+
+	foreign := lab.New(t)
+	badPort := uint16(lab.PortOf(t, foreign.Client.Address))
+	if c, err = r.Dial(ctx, 24, 101, f.Origin, badPort); err == nil {
+		c.Close()
+		t.Fatal("unexpected trust of unrelated CA")
+	}
+	bad := r.LinkChecks()[24]
+	if bad.State != "certificate" || bad.LastSuccessAt != old.LastSuccessAt {
+		t.Fatalf("wrong bad-certificate observation: %+v", bad)
+	}
+
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(closed.Addr().(*net.TCPAddr).Port)
+	closed.Close()
+	if c, err = r.Dial(ctx, 24, 101, f.Origin, port); err == nil {
+		c.Close()
+		t.Fatal("unexpected connection to closed listener")
+	}
+	failed := r.LinkChecks()[24]
+	if failed.State != "unreachable" || failed.LastSuccessAt != old.LastSuccessAt {
+		t.Fatalf("wrong offline observation: %+v", failed)
 	}
 }
