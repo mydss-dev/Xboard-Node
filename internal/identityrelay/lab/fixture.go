@@ -1,0 +1,237 @@
+// Package lab supplies ephemeral credentials and a loopback-only origin for
+// the relay proof. Never use these fixtures as deployment configuration.
+package lab
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cedar2025/xboard-node/internal/identityrelay"
+)
+
+type Fixture struct {
+	ServerPEM, ServerKeyPEM, CAPEM string
+	Revoke                         func(uint64)
+	Client                         identityrelay.Client
+	Other                          identityrelay.Client
+	NoCert                         identityrelay.Client
+	Origin                         string
+	Usage                          <-chan identityrelay.Usage
+}
+
+func New(t *testing.T) Fixture {
+	t.Helper()
+	now := time.Now()
+	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "relay test CA"}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	rootDER, err := x509.CreateCertificate(rand.Reader, root, root, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err = x509.ParseCertificate(rootDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(root)
+	mint := func(serial int64, name string, use x509.ExtKeyUsage) tls.Certificate {
+		key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if e != nil {
+			t.Fatal(e)
+		}
+		c := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{use}}
+		der, e := x509.CreateCertificate(rand.Reader, c, root, &key.PublicKey, rootKey)
+		if e != nil {
+			t.Fatal(e)
+		}
+		leaf, e := x509.ParseCertificate(der)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+	}
+	serverCertificate := mint(2, "relay.test", x509.ExtKeyUsageServerAuth)
+	good := mint(3, "good-peer.test", x509.ExtKeyUsageClientAuth)
+	other := mint(4, "other-peer.test", x509.ExtKeyUsageClientAuth)
+	goodPeer := identityrelay.Peer(sha256.Sum256(good.Leaf.RawSubjectPublicKeyInfo))
+	listen := func() net.Listener {
+		l, e := net.Listen("tcp", "127.0.0.1:0")
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { l.Close() })
+		return l
+	}
+	origin := Echo(t)
+	relay := listen()
+	usage := make(chan identityrelay.Usage, 16)
+	revoked := map[uint64]chan struct{}{101: make(chan struct{}), 202: make(chan struct{})}
+	var revoke sync.Mutex
+	h := identityrelay.Server{
+		Authorize: func(_ context.Context, p identityrelay.Peer, id uint64, target string) (<-chan struct{}, bool) {
+			return revoked[id], p == goodPeer && revoked[id] != nil && target == origin
+		},
+		DialTarget: func(ctx context.Context, target string) (net.Conn, error) {
+			if target != origin {
+				return nil, errors.New("lab origin only")
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp", target)
+		},
+		Record: func(u identityrelay.Usage) { usage <- u },
+	}
+	s := &http.Server{Handler: h, ReadHeaderTimeout: 2 * time.Second, MaxHeaderBytes: 2048, TLSConfig: &tls.Config{Certificates: []tls.Certificate{serverCertificate}, ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"}}}
+	go s.Serve(tls.NewListener(relay, s.TLSConfig))
+	t.Cleanup(func() { s.Close() })
+	client := func(certs ...tls.Certificate) identityrelay.Client {
+		return identityrelay.Client{Address: relay.Addr().String(), TLS: &tls.Config{ServerName: "relay.test", RootCAs: pool, Certificates: certs}}
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(serverCertificate.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Fixture{
+		Revoke: func(id uint64) {
+			revoke.Lock()
+			defer revoke.Unlock()
+			if ch := revoked[id]; ch != nil {
+				select {
+				case <-ch:
+				default:
+					close(ch)
+				}
+			}
+		},
+		ServerPEM:    string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: serverCertificate.Certificate[0]})),
+		ServerKeyPEM: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})),
+		CAPEM:        string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootDER})),
+		Client:       client(good), Other: client(other), NoCert: client(), Origin: origin, Usage: usage}
+}
+
+// Echo starts a loopback-only origin for payload verification.
+func Echo(t *testing.T) string {
+	t.Helper()
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			c, e := l.Accept()
+			if e != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				b := make([]byte, 4)
+				for {
+					if _, e := io.ReadFull(c, b); e != nil {
+						return
+					}
+					if _, e = c.Write(b); e != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return l.Addr().String()
+}
+
+// Port obtains a loopback port for a core whose configuration requires a number.
+func Port(t *testing.T) int {
+	t.Helper()
+	l, e := net.Listen("tcp", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+func PortOf(t *testing.T, target string) int {
+	t.Helper()
+	_, port, e := net.SplitHostPort(target)
+	if e != nil {
+		t.Fatal(e)
+	}
+	n, e := strconv.Atoi(port)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return n
+}
+func DialSOCKS(t *testing.T, port int, target string) net.Conn {
+	t.Helper()
+	c, e := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { c.Close() })
+	c.SetDeadline(time.Now().Add(4 * time.Second))
+	if _, e = c.Write([]byte{5, 1, 0}); e != nil {
+		t.Fatal(e)
+	}
+	b := make([]byte, 2)
+	if _, e = io.ReadFull(c, b); e != nil || b[1] != 0 {
+		t.Fatalf("SOCKS auth %v %v", b, e)
+	}
+	host, _, e := net.SplitHostPort(target)
+	if e != nil {
+		t.Fatal(e)
+	}
+	req := append([]byte{5, 1, 0, 1}, net.ParseIP(host).To4()...)
+	req = binary.BigEndian.AppendUint16(req, uint16(PortOf(t, target)))
+	if _, e = c.Write(req); e != nil {
+		t.Fatal(e)
+	}
+	b = make([]byte, 4)
+	if _, e = io.ReadFull(c, b); e != nil || b[1] != 0 {
+		t.Fatalf("SOCKS connect %v %v", b, e)
+	}
+	switch b[3] {
+	case 1:
+		b = make([]byte, 6)
+	case 4:
+		b = make([]byte, 18)
+	default:
+		t.Fatalf("SOCKS response %v", b)
+	}
+	if _, e = io.ReadFull(c, b); e != nil {
+		t.Fatal(e)
+	}
+	return c
+}
+func Probe(t *testing.T, port int, target string) {
+	t.Helper()
+	c := DialSOCKS(t, port, target)
+	defer c.Close()
+	if _, e := c.Write([]byte("TEST")); e != nil {
+		t.Fatal(e)
+	}
+	b := make([]byte, 4)
+	if _, e := io.ReadFull(c, b); e != nil || string(b) != "TEST" {
+		t.Fatalf("echo %q: %v", b, e)
+	}
+}
