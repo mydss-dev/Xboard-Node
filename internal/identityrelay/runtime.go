@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 )
 
 const Protocol = "identity-relay"
@@ -510,7 +511,27 @@ func publicTarget(ip netip.Addr) bool {
 }
 
 func dialPublicTarget(ctx context.Context, target string) (net.Conn, error) {
-	return dialPublicNetwork(ctx, "tcp", target)
+	dialer := publicTCPDialer()
+	return dialer.DialContext(ctx, "tcp", target)
+}
+
+func publicTCPDialer() net.Dialer {
+	return net.Dialer{
+		// Let Go resolve the hostname and race address families. Control runs
+		// before each connect with the concrete address that socket will use,
+		// so every attempt still passes the relay's public-destination policy.
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return err
+			}
+			ip, err := netip.ParseAddr(host)
+			if err != nil || !publicTarget(ip) {
+				return errors.New("relay destination is not a public address")
+			}
+			return nil
+		},
+	}
 }
 
 func dialPublicNetwork(ctx context.Context, network string, target string) (net.Conn, error) {
