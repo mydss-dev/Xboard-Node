@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strconv"
 
 	"github.com/cedar2025/xboard-node/internal/identityrelay"
 	"github.com/sagernet/sing-box/adapter"
@@ -35,12 +36,31 @@ func (o *identityOutbound) DialContext(ctx context.Context, network string, targ
 	if md == nil || md.User == "" || network != "tcp" {
 		return nil, errors.New("relay requires an authenticated TCP connection")
 	}
-	uid := o.relay.UserID(md.User)
+	uid := o.relay.UserID(o.authenticatedUserKey(*md))
 	if uid == 0 {
 		return nil, errors.New("relay user not eligible")
+	}
+	if md.InboundType == "naive" {
+		// HTTP/1 CONNECT hijacks the socket and returns from ServeHTTP.
+		// The request context then ends even though the managed tunnel lives on.
+		// Close and user-lease revocation still terminate the relay connection.
+		ctx = context.WithoutCancel(ctx)
 	}
 	return o.relay.Dial(ctx, o.exit, uid, target.String())
 }
 func (*identityOutbound) ListenPacket(context.Context, addr.Socksaddr) (net.PacketConn, error) {
 	return nil, errors.New("identity relay does not support UDP")
+}
+
+// Only the verified Naive inbound legitimately supplies decimal user IDs.
+// Resolve against the currently eligible snapshot, not a client header.
+func (o *identityOutbound) authenticatedUserKey(md adapter.InboundContext) string {
+	if md.InboundType != "naive" {
+		return md.User
+	}
+	id, err := strconv.ParseUint(md.User, 10, 64)
+	if err != nil || id == 0 || strconv.FormatUint(id, 10) != md.User {
+		return ""
+	}
+	return o.relay.UserKey(id)
 }

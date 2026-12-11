@@ -293,6 +293,17 @@ func (r *Runtime) UserID(key string) uint64 {
 	return r.byKey[key]
 }
 
+// UserKey resolves an already authenticated numeric account name for kernels
+// that report the configured numeric name instead of the UUID.
+func (r *Runtime) UserKey(id uint64) string {
+	if r == nil {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.byID[id].credential
+}
+
 func (r *Runtime) HasTarget(id int) bool {
 	if r == nil {
 		return false

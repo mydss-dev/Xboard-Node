@@ -60,3 +60,17 @@ against the node's actual machine. Open no new public listener.
   coverage on the pinned sing-box and Xray builds. Other protocols need their
   own checks. Remote machine authorization, actual packet behavior and latency,
   and MySQL billing should be accepted in a dedicated environment before rollout.
+
+## Verified inlet protocols
+
+The private relay forwards TCP payloads independently of the client's
+authenticated ingress protocol. The real-client loopback tests cover:
+
+| Core | Ingress protocols exercised with TCP payloads |
+| --- | --- |
+| sing-box (with `with_quic`) | VLESS, Trojan, VMess, Shadowsocks (AES-128-GCM), SOCKS, HTTP, AnyTLS, Mieru (TCP transport), Hysteria 1/2, TUIC, Naive (TLS HTTP/1.1) |
+| Xray | VLESS, Trojan, VMess, Shadowsocks (AES-128-GCM), Hysteria 2 |
+
+Hysteria or TUIC ingress over QUIC in these tests does **not** mean the relay
+carries UDP payloads. UDP/XUDP delivery and additional protocol transport or
+cipher combinations are not certified by this matrix.

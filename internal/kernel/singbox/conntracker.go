@@ -207,15 +207,22 @@ func (t *ConnTracker) ClearGlobalDevices() {
 func (t *ConnTracker) RoutedConnection(
 	ctx context.Context, conn net.Conn,
 	metadata adapter.InboundContext,
-	_ adapter.Rule, _ adapter.Outbound,
+	_ adapter.Rule, outbound adapter.Outbound,
 ) net.Conn {
 	uuid := metadata.User
+	if relay, ok := outbound.(*identityOutbound); ok && metadata.InboundType == "naive" {
+		uuid = relay.authenticatedUserKey(metadata)
+	}
 	sourceIP := metadata.Source.Addr.String()
 
 	t.usersMu.RLock()
 	uid := t.uuidMap[uuid]
 	us := t.users[uid]
 	t.usersMu.RUnlock()
+	if _, ok := outbound.(*identityOutbound); ok && metadata.InboundType == "naive" && us == nil {
+		_ = conn.Close()
+		return conn
+	}
 
 	// Device limit gate-keeping
 	if dlf := t.deviceLimitFunc.Load(); dlf != nil {
