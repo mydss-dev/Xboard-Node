@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -12,6 +14,9 @@ import (
 	"github.com/cedar2025/xboard-node/internal/identityrelay/lab"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
+	"github.com/sagernet/sing-vmess/vless"
+	"github.com/sagernet/sing/common/logger"
+	metadata "github.com/sagernet/sing/common/metadata"
 	core "github.com/xtls/xray-core/core"
 	conf "github.com/xtls/xray-core/infra/conf/serial"
 )
@@ -118,16 +123,41 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 		})
 	}
 	t.Run("vless-xudp", func(t *testing.T) {
-		port := lab.Port(t)
 		u := users[0]
-		startIdentityLabXray(t, M{
-			"log":      M{"loglevel": "none", "access": "none", "error": "none"},
-			"inbounds": []M{{"protocol": "socks", "tag": "client", "listen": "127.0.0.1", "port": port, "settings": M{"auth": "noauth", "udp": true}}},
-			"outbounds": []M{{"protocol": "vless", "tag": "entry",
-				"mux":      M{"enabled": true, "concurrency": -1, "xudpConcurrency": 4, "xudpProxyUDP443": "allow"},
-				"settings": M{"vnext": []M{{"address": "127.0.0.1", "port": ports[0], "users": []M{{"id": u.UUID, "encryption": "none"}}}}}}},
-		}, nil)
-		lab.ProbeUDP(t, port, f.PacketOrigin)
+		// Feed the real Xray VLESS/XUDP ingress from an independent client.
+		// The pinned Xray client-side SOCKS UDP dispatcher has an unrelated
+		// race with its mux frame decoder when reusing response metadata.
+		client, err := vless.NewClient(u.UUID, "", logger.NOP())
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(ports[0])), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		if err = raw.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		dest := metadata.ParseSocksaddr(f.PacketOrigin)
+		c, err := client.DialEarlyXUDPPacketConn(raw, dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := map[string]bool{"one": true, "two!": true}
+		for payload := range expected {
+			if _, err = c.WriteTo([]byte(payload), dest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for range 2 {
+			var data [256]byte
+			n, source, err := c.ReadFrom(data[:])
+			if err != nil || source.String() != dest.String() || !expected[string(data[:n])] {
+				t.Fatalf("XUDP reply %q from %v, want separate datagrams from %v: %v", data[:n], source, dest, err)
+			}
+			delete(expected, string(data[:n]))
+		}
 		relayRuntime.SetUsers(nil)
 		select {
 		case got := <-f.Usage:
