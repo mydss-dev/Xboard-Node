@@ -143,3 +143,11 @@ func (p *MachinePanelControlPlane) Metrics() APIMetrics {
 	api := p.client.SnapshotMetrics()
 	return APIMetrics{Success: api.Success, Failure: api.Failure}
 }
+
+func (p *MachinePanelControlPlane) ReportRelayUsage(id string, up, down int64) error {
+	return p.client.ReportRelayUsage(id, up, down)
+}
+
+func (p *MachinePanelControlPlane) RelayUsers(ctx context.Context) (map[int][]uint64, error) {
+	return p.client.GetRelayUsers(ctx)
+}

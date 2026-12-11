@@ -88,6 +88,10 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 // into an Xray outbound object. Xray uses a nested layout where protocol-
 // specific fields go inside a "settings" key, and chain proxying uses "proxySettings".
 func outboundConfigToXray(oc model.OutboundConfig) M {
+	if oc.Protocol == "identity-relay" {
+		// The typed internal adapter replaces this fail-closed placeholder before startup.
+		return M{"protocol": "blackhole", "tag": oc.Tag}
+	}
 	m := M{
 		"protocol": oc.Protocol,
 		"tag":      oc.Tag,

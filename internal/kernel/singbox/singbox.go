@@ -9,8 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cedar2025/xboard-node/internal/identityrelay"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/include"
 	singLog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
@@ -35,7 +37,8 @@ const drainTimeout = 5 * time.Second
 // UpdatableInbound interface, which hot-swaps user credentials without
 // restarting listeners — zero connection disruption.
 type SingBox struct {
-	cfg config.KernelConfig
+	cfg   config.KernelConfig
+	relay *identityrelay.Runtime
 
 	mu     sync.RWMutex
 	box    *box.Box
@@ -106,7 +109,9 @@ func (s *SingBox) startLocked(nodeConfig *model.NodeSpec, users []model.UserSpec
 	nlog.Core().Debug("sing-box config generated", "len", len(data))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	ctx = include.Context(ctx)
+	reg := include.OutboundRegistry()
+	outbound.Register[identityrelay.Options](reg, identityrelay.Protocol, newIdentityOutbound)
+	ctx = box.Context(identityrelay.WithRuntime(ctx, s.relay), include.InboundRegistry(), reg, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry())
 
 	opts, err := singJSON.UnmarshalExtendedContext[option.Options](ctx, data)
 	if err != nil {

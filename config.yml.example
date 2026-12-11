@@ -10,6 +10,7 @@
 # ── Multiple instances ──
 # kernel:
 #   type: "singbox"
+#   identity_relay_file: "/etc/xboard-relay/nodes.json" # Optional; see docs/identity-relay.md
 # log:
 #   level: "info"
 # instances:

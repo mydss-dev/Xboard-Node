@@ -42,7 +42,7 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 		exactTags[tag] = true
 	}
 	for _, rule := range n.Routes {
-		if rule.Action == "proxy" && strings.HasPrefix(rule.ActionValue, "xboard-exit-") && !exactTags[rule.ActionValue] {
+		if rule.Action == "proxy" && (strings.HasPrefix(rule.ActionValue, "xboard-exit-") || strings.HasPrefix(rule.ActionValue, "xboard-relay-")) && !exactTags[rule.ActionValue] {
 			return fmt.Errorf("panel route references unknown outbound %q", rule.ActionValue)
 		}
 	}

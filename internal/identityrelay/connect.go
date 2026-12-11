@@ -102,6 +102,7 @@ type Server struct {
 	Authorize  func(context.Context, Peer, uint64, string) (revoked <-chan struct{}, allowed bool)
 	DialTarget func(context.Context, string) (net.Conn, error)
 	Record     func(Usage)
+	Count      func(up, down int64)
 }
 
 func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -171,7 +172,11 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = src.SetDeadline(time.Time{})
 	upCh := make(chan int64, 1)
 	go func() {
-		n, e := io.Copy(dst, rw.Reader)
+		n, e := io.Copy(meteredWriter{dst, func(n int64) {
+			if s.Count != nil {
+				s.Count(n, 0)
+			}
+		}}, rw.Reader)
 		if e != nil {
 			src.Close()
 			dst.Close()
@@ -180,7 +185,11 @@ func (s Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		upCh <- n
 	}()
-	down, e := io.Copy(src, dst)
+	down, e := io.Copy(meteredWriter{src, func(n int64) {
+		if s.Count != nil {
+			s.Count(0, n)
+		}
+	}}, dst)
 	if e != nil {
 		src.Close()
 		dst.Close()
@@ -211,4 +220,17 @@ func validTarget(target string) bool {
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
 	return err == nil && n > 0
+}
+
+type meteredWriter struct {
+	io.Writer
+	count func(int64)
+}
+
+func (w meteredWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if n > 0 {
+		w.count(int64(n))
+	}
+	return n, err
 }

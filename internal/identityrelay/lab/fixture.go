@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -19,6 +20,8 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -234,4 +237,42 @@ func Probe(t *testing.T, port int, target string) {
 	if _, e := io.ReadFull(c, b); e != nil || string(b) != "TEST" {
 		t.Fatalf("echo %q: %v", b, e)
 	}
+}
+
+// SourceRuntime uses the production configuration loader and adapter. The
+// lab exit still uses the loopback-only destination dialer above.
+func (f Fixture) SourceRuntime(t *testing.T, exit int, users map[uint64]string) *identityrelay.Runtime {
+	t.Helper()
+	path := t.TempDir()
+	c := f.Client.TLS.Certificates[0]
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Certificate[0]})
+	k, e := x509.MarshalPKCS8PrivateKey(c.PrivateKey)
+	if e != nil {
+		t.Fatal(e)
+	}
+	key := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: k})
+	for name, data := range map[string][]byte{"ca.pem": []byte(f.CAPEM), "client.pem": cert, "key.pem": key} {
+		if e := os.WriteFile(filepath.Join(path, name), data, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	profile := map[int]any{1: map[string]any{
+		"certificate": filepath.Join(path, "client.pem"), "key": filepath.Join(path, "key.pem"), "ca": filepath.Join(path, "ca.pem"),
+		"targets": map[int]any{exit: map[string]string{"address": f.Client.Address, "server_name": "relay.test"}},
+	}}
+	data, e := json.Marshal(profile)
+	if e != nil {
+		t.Fatal(e)
+	}
+	cfg := filepath.Join(path, "relay.json")
+	if e = os.WriteFile(cfg, data, 0600); e != nil {
+		t.Fatal(e)
+	}
+	r, e := identityrelay.Load(cfg, 1)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(r.Close)
+	r.SetUsers(users)
+	return r
 }

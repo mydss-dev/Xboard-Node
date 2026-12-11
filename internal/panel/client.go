@@ -2,6 +2,7 @@ package panel
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -414,6 +415,9 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 }
 
 func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
+	return c.doRequestContext(context.Background(), method, path, body, ifNoneMatch)
+}
+func (c *Client) doRequestContext(ctx context.Context, method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
 	fullURL := c.baseURL + path
 
 	var bodyReader io.Reader
@@ -428,7 +432,7 @@ func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string)
 		bodyReader = bytes.NewReader(merged)
 	}
 
-	req, err := http.NewRequest(method, fullURL, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
@@ -476,4 +480,37 @@ func (c *Client) SnapshotMetrics() APIMetrics {
 		Success: c.apiSuccess.Load(),
 		Failure: c.apiFailure.Load(),
 	}
+}
+
+func (c *Client) ReportRelayUsage(id string, up, down int64) error {
+	if c.machineID <= 0 || c.nodeID <= 0 {
+		return fmt.Errorf("relay statistics require a machine-bound node")
+	}
+	return c.postJSON("/api/v2/server/relay-usage", map[string]any{"session_id": id, "up": up, "down": down})
+}
+
+func (c *Client) GetRelayUsers(ctx context.Context) (map[int][]uint64, error) {
+	if c.machineID <= 0 || c.nodeID <= 0 {
+		return nil, fmt.Errorf("relay users require a machine-bound node")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := c.doRequestContext(ctx, "POST", "/api/v2/server/relay-users", nil, "")
+	if err != nil {
+		return nil, err
+	}
+	defer drainAndClose(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("relay users request returned %d", resp.StatusCode)
+	}
+	var payload struct {
+		Sources map[int][]uint64 `json:"sources"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	if payload.Sources == nil {
+		return nil, fmt.Errorf("relay users response missing source assignments")
+	}
+	return payload.Sources, nil
 }

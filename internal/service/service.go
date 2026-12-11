@@ -18,6 +18,7 @@ import (
 	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
+	"github.com/cedar2025/xboard-node/internal/identityrelay"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
 	"github.com/cedar2025/xboard-node/internal/kernel/xray"
@@ -29,6 +30,7 @@ import (
 )
 
 type Service struct {
+	relay        *identityrelay.Runtime
 	cfg          *config.Config
 	source       controlplane.Source
 	sink         controlplane.Sink
@@ -169,6 +171,37 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 }
 
 func (s *Service) Run(ctx context.Context) error {
+	if file := s.cfg.Kernel.IdentityRelayFile; file != "" {
+		var relay *identityrelay.Runtime
+		var err error
+		if s.cfg.Panel.MachineID <= 0 || s.cfg.Panel.NodeID <= 0 {
+			err = fmt.Errorf("identity relay requires a machine-bound node")
+		} else {
+			relay, err = identityrelay.Load(file, s.cfg.Panel.NodeID)
+		}
+		if err != nil {
+			nlog.Core().Error("identity relay unavailable; ordinary ingress stays enabled", "error", err)
+			relay = nil
+		}
+		s.relay = relay
+		if relay != nil {
+			consumer, ok := s.kernel.(interface{ SetIdentityRelay(*identityrelay.Runtime) })
+			if !ok {
+				relay.Close()
+				return fmt.Errorf("kernel does not support identity relay")
+			}
+			consumer.SetIdentityRelay(relay)
+			defer relay.Close()
+			go s.refreshRelayUsers(ctx)
+			go func() {
+				if err := relay.Serve(); err != nil {
+					nlog.Core().Error("identity relay listener exited", "error", err)
+					relay.Close()
+				}
+			}()
+		}
+	}
+
 	// Start cert manager (handles auto-TLS or manual cert verification)
 	if err := s.cert.Start(ctx); err != nil {
 		return fmt.Errorf("cert manager: %w", err)
@@ -205,6 +238,9 @@ func (s *Service) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			if s.relay != nil {
+				s.relay.Close()
+			}
 			s.pushReportSync()
 			return nil
 
@@ -690,6 +726,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 // ─── User state helpers ─────────────────────────────────────────────────────
 
 func (s *Service) updateUserState(users []model.UserSpec) {
+	s.updateRelayUsers(users)
 	if users == nil {
 		users = []model.UserSpec{}
 	}
@@ -708,6 +745,7 @@ func (s *Service) prepareUserState(users []model.UserSpec) (prevUsers []model.Us
 
 	s.limiter.UpdateUsers(users)
 	s.speedTracker.UpdateBuckets()
+	s.updateRelayUsers(users)
 
 	s.metricsMu.Lock()
 	s.lastUsers = append([]model.UserSpec(nil), users...)
@@ -722,10 +760,73 @@ func (s *Service) restoreUserState(users []model.UserSpec, hash string) {
 	}
 	s.limiter.UpdateUsers(users)
 	s.speedTracker.UpdateBuckets()
+	s.updateRelayUsers(users)
 	s.metricsMu.Lock()
 	s.lastUsers = append([]model.UserSpec(nil), users...)
 	s.metricsMu.Unlock()
 	s.lastUserHash = hash
+}
+
+func (s *Service) updateRelayUsers(users []model.UserSpec) {
+	if s.relay == nil {
+		return
+	}
+	eligible := make(map[uint64]string, len(users))
+	for _, u := range users {
+		if u.ID > 0 {
+			eligible[uint64(u.ID)] = u.UUID
+		}
+	}
+	s.relay.SetUsers(eligible)
+}
+
+// Only configured exits poll this independent authorization. Failure revokes
+// relay-only access without changing ordinary ingress or its user list.
+func (s *Service) refreshRelayUsers(ctx context.Context) {
+	listening, _ := s.relay.Readiness()
+	if !listening {
+		return
+	}
+	source, ok := s.source.(interface {
+		RelayUsers(context.Context) (map[int][]uint64, error)
+	})
+	if !ok {
+		return
+	}
+	refresh := func() {
+		users, err := source.RelayUsers(ctx)
+		if err != nil {
+			nlog.Core().Warn("identity relay authorization unavailable", "error", err)
+			users = nil
+		}
+		s.relay.SetIncomingUsers(users)
+	}
+	refresh()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			refresh()
+		}
+	}
+}
+func (s *Service) reportRelayUsage() {
+	id, up, down := s.relay.Usage()
+	if id == "" || (up == 0 && down == 0) {
+		return
+	}
+	reporter, ok := s.sink.(interface {
+		ReportRelayUsage(string, int64, int64) error
+	})
+	if !ok {
+		return
+	}
+	if err := reporter.ReportRelayUsage(id, up, down); err != nil {
+		nlog.Core().Warn("identity relay statistics report failed", "error", err)
+	}
 }
 
 // startKernel starts (or restarts) the kernel with the given config/users and
@@ -984,6 +1085,7 @@ func (s *Service) pushReportAsync() {
 
 	go func() {
 		defer s.pushActive.Store(false)
+		defer s.reportRelayUsage()
 		if err := s.sink.Report(controlplane.ReportPayload{Traffic: traffic, Alive: aliveIPs, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}); err != nil {
 			nlog.Core().Warn("failed to push report", "error", err)
 			if len(traffic) > 0 {
@@ -1002,6 +1104,7 @@ func (s *Service) pushReportAsync() {
 
 // pushReportSync is used only during shutdown to ensure final data is sent.
 func (s *Service) pushReportSync() {
+	defer s.reportRelayUsage()
 	if !s.sink.SupportsReporting() {
 		return
 	}
@@ -1027,6 +1130,10 @@ func (s *Service) buildMetrics(status monitor.Status) map[string]interface{} {
 	s.metricsMu.RUnlock()
 
 	m := make(map[string]interface{})
+	if s.relay != nil {
+		listening, targets := s.relay.Readiness()
+		m["identity_relay"] = map[string]any{"listener": listening, "targets": targets}
+	}
 	online := s.tracker.CurrentOnline()
 
 	m["uptime"] = status.Uptime

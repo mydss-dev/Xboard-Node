@@ -4,10 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"net"
 	"strconv"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,74 +12,15 @@ import (
 	"github.com/cedar2025/xboard-node/internal/identityrelay/lab"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/model"
-	"github.com/xtls/xray-core/common"
-	"github.com/xtls/xray-core/common/buf"
-	XNet "github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/common/serial"
-	"github.com/xtls/xray-core/common/session"
 	core "github.com/xtls/xray-core/core"
 	conf "github.com/xtls/xray-core/infra/conf/serial"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/internet"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 )
-
-type xrayRelayLab struct{ client identityrelay.Client }
-
-var xrayRelayLabRegistry sync.Map
-
-func init() {
-	common.Must(common.RegisterConfig((*wrapperspb.BytesValue)(nil), func(_ context.Context, c interface{}) (interface{}, error) {
-		if r, ok := xrayRelayLabRegistry.Load(string(c.(*wrapperspb.BytesValue).Value)); ok {
-			return r, nil
-		}
-		return nil, errors.New("unknown isolated relay fixture")
-	}))
-}
-func (h *xrayRelayLab) Process(ctx context.Context, link *transport.Link, _ internet.Dialer) error {
-	ins := session.InboundFromContext(ctx)
-	outs := session.OutboundsFromContext(ctx)
-	if ins == nil || ins.User == nil || len(outs) == 0 || outs[len(outs)-1].Target.Network != XNet.Network_TCP {
-		return errors.New("relay lab: missing identity or non-TCP destination")
-	}
-	var id uint64
-	switch ins.User.Email {
-	case userEmail(101):
-		id = 101
-	case userEmail(202):
-		id = 202
-	default:
-		return errors.New("relay lab: unregistered inbound user")
-	}
-	target := outs[len(outs)-1].Target
-	c, e := h.client.Dial(ctx, id, net.JoinHostPort(target.Address.String(), strconv.Itoa(int(target.Port))))
-	if e != nil {
-		return e
-	}
-	defer c.Close()
-	c.SetDeadline(time.Now().Add(5 * time.Second))
-	done := make(chan error, 1)
-	go func() {
-		e := buf.Copy(link.Reader, buf.NewWriter(c))
-		if w, ok := c.(interface{ CloseWrite() error }); ok {
-			_ = w.CloseWrite()
-		}
-		done <- e
-	}()
-	e = buf.Copy(buf.NewReader(c), link.Writer)
-	c.Close()
-	common.Interrupt(link.Reader)
-	<-done
-	return e
-}
 
 func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 	f := lab.New(t)
 	directTarget := lab.Echo(t)
 	users := []model.UserSpec{{ID: 101, UUID: "5593ccbf-d7c5-438d-93b4-89a8318a3a03"}, {ID: 202, UUID: "af301bab-a40b-4f90-83d7-d5ff31ef5ee0"}}
-	relayConfigKey := f.Client.Address
-	xrayRelayLabRegistry.Store(relayConfigKey, &xrayRelayLab{client: f.Client})
-	t.Cleanup(func() { xrayRelayLabRegistry.Delete(relayConfigKey) })
+	relayRuntime := f.SourceRuntime(t, 24, map[uint64]string{101: users[0].UUID, 202: users[1].UUID})
 	ports := []int{lab.Port(t), lab.Port(t)}
 	inbounds := []M{}
 	for i, proto := range []string{"vless", "trojan"} {
@@ -100,7 +38,7 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 		"outbounds": []M{{"protocol": "freedom", "tag": "direct"}, {"protocol": "freedom", "tag": "relay"}},
 		"routing":   M{"rules": []M{{"type": "field", "port": strconv.Itoa(lab.PortOf(t, f.Origin)), "outboundTag": "relay"}}},
 	}
-	node := startIdentityLabXray(t, serverConfig, relayConfigKey)
+	node := startIdentityLabXray(t, serverConfig, relayRuntime)
 	k := &Xray{instance: node, users: users, cumTraffic: map[int][2]int64{}}
 	for i, proto := range []string{"vless", "trojan"} {
 		t.Run(proto, func(t *testing.T) {
@@ -117,7 +55,7 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 				"log":       M{"loglevel": "none", "access": "none", "error": "none"},
 				"inbounds":  []M{{"protocol": "socks", "tag": "client", "listen": "127.0.0.1", "port": port, "settings": M{"auth": "noauth"}}},
 				"outbounds": []M{ob},
-			}, "")
+			}, nil)
 			lab.Probe(t, port, f.Origin)
 			select {
 			case u := <-f.Usage:
@@ -145,7 +83,7 @@ func TestIdentityRelayLabXrayRealInboundProtocols(t *testing.T) {
 		})
 	}
 }
-func startIdentityLabXray(t *testing.T, v M, relay string) *core.Instance {
+func startIdentityLabXray(t *testing.T, v M, relay *identityrelay.Runtime) *core.Instance {
 	t.Helper()
 	raw, e := json.Marshal(v)
 	if e != nil {
@@ -155,14 +93,13 @@ func startIdentityLabXray(t *testing.T, v M, relay string) *core.Instance {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if relay != "" {
-		for _, ob := range pb.Outbound {
-			if ob.Tag == "relay" {
-				ob.ProxySettings = serial.ToTypedMessage(wrapperspb.Bytes([]byte(relay)))
-			}
+	if relay != nil {
+		spec := &model.NodeSpec{CustomOutbounds: []model.OutboundConfig{{Tag: "relay", Protocol: identityrelay.Protocol, Settings: M{"exit_node_id": 24}}}}
+		if e = selectIdentityOutbounds(pb, spec); e != nil {
+			t.Fatal(e)
 		}
 	}
-	b, e := core.New(pb)
+	b, e := core.NewWithContext(identityrelay.WithRuntime(context.Background(), relay), pb)
 	if e != nil {
 		t.Fatal(e)
 	}

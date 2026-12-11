@@ -47,7 +47,11 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 		if protocol == "" {
 			return fmt.Errorf("custom_outbounds[%d].protocol is required", i)
 		}
-		if kernelType != "" {
+		if protocol == "identity-relay" {
+			if !strings.HasPrefix(tag, "xboard-relay-") || outbound.ProxyTag != "" || len(outbound.Settings) != 1 || !positiveNodeID(outbound.Settings["exit_node_id"]) {
+				return fmt.Errorf("invalid managed identity relay outbound %q", tag)
+			}
+		} else if kernelType != "" {
 			if _, ok := allowedProtocols[protocol]; !ok {
 				return fmt.Errorf("custom_outbounds[%d].protocol %q is not supported by kernel %q", i, outbound.Protocol, kernelType)
 			}
@@ -136,4 +140,9 @@ func asPort(value any) (int, error) {
 	default:
 		return 0, fmt.Errorf("must be an integer")
 	}
+}
+
+func positiveNodeID(value any) bool {
+	id, err := strconv.ParseUint(fmt.Sprint(value), 10, 32)
+	return err == nil && id > 0
 }

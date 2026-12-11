@@ -3,8 +3,6 @@ package singbox
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"net"
 	"testing"
 	"time"
 
@@ -16,12 +14,10 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	"github.com/sagernet/sing-box/include"
-	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-tun"
 	singJSON "github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
-	MAddr "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
 )
@@ -49,23 +45,6 @@ func (relayLabMonitor) RegisterCallback(tun.DefaultInterfaceUpdateCallback) *lis
 	return nil
 }
 
-type relayLabOutbound struct {
-	outbound.Adapter
-	client identityrelay.Client
-	users  map[string]uint64
-}
-
-func (o *relayLabOutbound) DialContext(ctx context.Context, network string, dst MAddr.Socksaddr) (net.Conn, error) {
-	md := adapter.ContextFrom(ctx)
-	if md == nil || network != "tcp" || o.users[md.User] == 0 {
-		return nil, errors.New("relay lab: missing authenticated user or unsupported network")
-	}
-	return o.client.Dial(ctx, o.users[md.User], dst.String())
-}
-func (*relayLabOutbound) ListenPacket(context.Context, MAddr.Socksaddr) (net.PacketConn, error) {
-	return nil, errors.New("relay lab: UDP not implemented")
-}
-
 func TestIdentityRelayLabRealInboundProtocols(t *testing.T) {
 	f := lab.New(t)
 	directTarget := lab.Echo(t)
@@ -73,7 +52,7 @@ func TestIdentityRelayLabRealInboundProtocols(t *testing.T) {
 		{ID: 101, UUID: "5593ccbf-d7c5-438d-93b4-89a8318a3a03"},
 		{ID: 202, UUID: "af301bab-a40b-4f90-83d7-d5ff31ef5ee0"},
 	}
-	userIDs := map[string]uint64{users[0].UUID: 101, users[1].UUID: 202}
+	relayRuntime := f.SourceRuntime(t, 24, map[uint64]string{101: users[0].UUID, 202: users[1].UUID})
 	tracker := NewConnTracker(0)
 	tracker.SetUserMap(map[string]int{users[0].UUID: 101, users[1].UUID: 202})
 	ports := map[string]int{"vless": lab.Port(t), "trojan": lab.Port(t)}
@@ -87,13 +66,11 @@ func TestIdentityRelayLabRealInboundProtocols(t *testing.T) {
 		inbounds = append(inbounds, item)
 	}
 	reg := include.OutboundRegistry()
-	outbound.Register[struct{}](reg, "identity-relay-lab", func(_ context.Context, _ adapter.Router, _ log.ContextLogger, tag string, _ struct{}) (adapter.Outbound, error) {
-		return &relayLabOutbound{Adapter: outbound.NewAdapter("identity-relay-lab", tag, []string{"tcp"}, nil), client: f.Client, users: userIDs}, nil
-	})
-	serverCtx := box.Context(context.Background(), include.InboundRegistry(), reg, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry())
+	outbound.Register[identityrelay.Options](reg, identityrelay.Protocol, newIdentityOutbound)
+	serverCtx := box.Context(identityrelay.WithRuntime(context.Background(), relayRuntime), include.InboundRegistry(), reg, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry())
 	server := startIdentityLabBox(t, serverCtx, M{
 		"log": M{"disabled": true}, "inbounds": inbounds,
-		"outbounds": []M{{"type": "direct", "tag": "direct"}, {"type": "identity-relay-lab", "tag": "relay"}},
+		"outbounds": []M{{"type": "direct", "tag": "direct"}, {"type": identityrelay.Protocol, "tag": "relay", "exit_node_id": 24}},
 		"route":     M{"rules": []M{{"port": []int{lab.PortOf(t, f.Origin)}, "action": "route", "outbound": "relay"}}, "final": "direct"},
 	})
 	server.Router().AppendTracker(tracker)
