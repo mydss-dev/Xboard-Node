@@ -27,6 +27,7 @@ type Client struct {
 	Address     string
 	TLS         *tls.Config
 	onHandshake func(string)
+	publicPeer  bool
 }
 
 type bufferedConn struct {
@@ -58,8 +59,13 @@ func (c Client) dial(ctx context.Context, userID uint64, target string, packet b
 	tc.NextProtos = []string{"http/1.1"}
 	hctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
-	dialer := &net.Dialer{}
-	raw, err := dialer.DialContext(hctx, "tcp", c.Address)
+	var raw net.Conn
+	var err error
+	if c.publicPeer {
+		raw, err = dialPublicTarget(hctx, c.Address)
+	} else {
+		raw, err = (&net.Dialer{}).DialContext(hctx, "tcp", c.Address)
+	}
 	if err != nil {
 		if c.onHandshake != nil && ctx.Err() == nil {
 			c.onHandshake("unreachable")

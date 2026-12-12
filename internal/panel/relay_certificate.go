@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/cedar2025/xboard-node/internal/identityrelay"
 	"io"
 	"net/http"
 	"net/url"
@@ -53,4 +54,49 @@ func (c *Client) IssueRelayCertificate(ctx context.Context, csr string) (string,
 		return "", errors.New("unexpected data in relay enrollment response")
 	}
 	return result.Certificate, nil
+}
+
+// RelayProfile and enrollment use the same authenticated, redirect-free HTTPS channel.
+func (c *Client) RelayProfile(ctx context.Context) (*identityrelay.Profile, error) {
+	base, err := url.Parse(c.baseURL)
+	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil ||
+		base.RawQuery != "" || base.Fragment != "" || c.machineID <= 0 || c.nodeID <= 0 {
+		return nil, errors.New("relay profile requires the machine's HTTPS panel")
+	}
+	payload := make(map[string]interface{})
+	c.injectAuth(payload)
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/v2/server/relay-profile", bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	client := *c.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("relay profile responded with HTTP %d", resp.StatusCode)
+	}
+	var result struct {
+		Profile json.RawMessage `json:"profile"`
+	}
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 1<<20))
+	if err := dec.Decode(&result); err != nil || len(result.Profile) == 0 {
+		return nil, errors.New("invalid relay profile response")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("unexpected data in relay profile response")
+	}
+	var profile *identityrelay.Profile
+	err = json.Unmarshal(result.Profile, &profile)
+	return profile, err
 }

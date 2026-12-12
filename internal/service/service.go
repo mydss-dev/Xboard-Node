@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -171,18 +173,44 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	}
 }
 
-func keepRelayCertificate(ctx context.Context, relay *identityrelay.Runtime, issue func(context.Context, string) (string, error)) {
-	ticker := time.NewTicker(10 * time.Minute)
+func (s *Service) refreshManagedRelay(ctx context.Context, dir string) {
+	client := panel.NewClient(s.cfg.Panel)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		call, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := relay.EnrollIfDue(call, issue)
+	var previousError string
+	for ctx.Err() == nil {
+		call, cancel := context.WithTimeout(ctx, 5*time.Second)
+		profile, err := client.RelayProfile(call)
 		cancel()
-		if err != nil && ctx.Err() == nil {
-			nlog.Core().Warn("relay certificate enrollment will retry; active certificate not replaced", "error", err)
+		if err == nil {
+			err = s.relay.ApplyProfile(profile)
+		}
+		if err != nil {
+			_ = s.relay.ApplyProfile(nil)
+		} else if profile != nil {
+			err = os.MkdirAll(dir, 0700)
+			if err == nil {
+				issue, done := context.WithTimeout(ctx, 10*time.Second)
+				err = s.relay.EnrollIfDue(issue, client.IssueRelayCertificate)
+				done()
+			}
+			if s.relay.HasListener() {
+				users, usersErr := client.GetRelayUsers(ctx)
+				if usersErr != nil {
+					s.relay.SetIncomingUsers(nil)
+					if err == nil {
+						err = usersErr
+					}
+				} else {
+					s.relay.SetIncomingUsers(users)
+				}
+			}
+		}
+		if err != nil && err.Error() != previousError && ctx.Err() == nil {
+			previousError = err.Error()
+			nlog.Core().Warn("managed relay unavailable; ordinary ingress stays enabled", "error", err)
+		} else if err == nil {
+			previousError = ""
 		}
 		select {
 		case <-ctx.Done():
@@ -193,37 +221,25 @@ func keepRelayCertificate(ctx context.Context, relay *identityrelay.Runtime, iss
 }
 
 func (s *Service) Run(ctx context.Context) error {
-	if file := s.cfg.Kernel.IdentityRelayFile; file != "" {
-		var relay *identityrelay.Runtime
-		var err error
-		if s.cfg.Panel.MachineID <= 0 || s.cfg.Panel.NodeID <= 0 {
-			err = fmt.Errorf("identity relay requires a machine-bound node")
-		} else {
-			relay, err = identityrelay.Load(file, s.cfg.Panel.NodeID)
+	if s.cfg.Panel.MachineID > 0 && s.cfg.Panel.NodeID > 0 {
+		dir, err := filepath.Abs(filepath.Join(s.cfg.Kernel.ConfigDir, "relay-identity", fmt.Sprint(s.cfg.Panel.NodeID)))
+		if err == nil {
+			s.relay, err = identityrelay.NewManaged(s.cfg.Panel.NodeID, dir, s.cfg.Kernel.IdentityRelayFile)
 		}
 		if err != nil {
 			nlog.Core().Error("identity relay unavailable; ordinary ingress stays enabled", "error", err)
-			relay = nil
 		}
-		s.relay = relay
-		if relay != nil {
+		if s.relay != nil {
 			consumer, ok := s.kernel.(interface{ SetIdentityRelay(*identityrelay.Runtime) })
 			if !ok {
-				relay.Close()
+				s.relay.Close()
 				return fmt.Errorf("kernel does not support identity relay")
 			}
-			consumer.SetIdentityRelay(relay)
-			defer relay.Close()
-			go s.refreshRelayUsers(ctx)
-			if relay.ManagedCertificate() {
-				go keepRelayCertificate(ctx, relay, panel.NewClient(s.cfg.Panel).IssueRelayCertificate)
-			}
-			go func() {
-				if err := relay.Serve(); err != nil {
-					nlog.Core().Error("identity relay listener exited", "error", err)
-					relay.Close()
-				}
-			}()
+			consumer.SetIdentityRelay(s.relay)
+			relayCtx, cancel := context.WithCancel(ctx)
+			defer s.relay.Close()
+			defer cancel()
+			go s.refreshManagedRelay(relayCtx, dir)
 		}
 	}
 
@@ -807,42 +823,6 @@ func (s *Service) updateRelayUsers(users []model.UserSpec) {
 
 // Only configured exits poll this independent authorization. Failure revokes
 // relay-only access without changing ordinary ingress or its user list.
-func (s *Service) refreshRelayUsers(ctx context.Context) {
-	// A managed exit can start its listener before getting its first
-	// certificate. Keep this worker alive until enrollment makes it ready.
-	if !s.relay.HasListener() {
-		return
-	}
-	source, ok := s.source.(interface {
-		RelayUsers(context.Context) (map[int][]uint64, error)
-	})
-	if !ok {
-		return
-	}
-	refresh := func() {
-		listening, _ := s.relay.Readiness()
-		if !listening {
-			return
-		}
-		users, err := source.RelayUsers(ctx)
-		if err != nil {
-			nlog.Core().Warn("identity relay authorization unavailable", "error", err)
-			users = nil
-		}
-		s.relay.SetIncomingUsers(users)
-	}
-	refresh()
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			refresh()
-		}
-	}
-}
 func (s *Service) reportRelayUsage() {
 	id, users := s.relay.Usage()
 	if id == "" || len(users) == 0 {

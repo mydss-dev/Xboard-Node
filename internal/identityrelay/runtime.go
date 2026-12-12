@@ -62,8 +62,8 @@ type userLease struct {
 	revoked    chan struct{}
 }
 
-// Runtime is local to one node. Panel configuration selects an exit ID, but
-// never supplies the relay certificates, peer trust, or arbitrary dial address.
+// Runtime is local to one node. Managed trust comes from the HTTPS panel;
+// the node private key always remains local.
 type Runtime struct {
 	renewal     *managedCertificatePaths
 	linkChecks  map[int]LinkCheck
@@ -79,26 +79,36 @@ type Runtime struct {
 	session     string
 	userUsage   sync.Map // uint64 -> *relayUserMeter
 	closed      bool
+	listenPort  uint16
+	managedCA   string
 	active      sync.WaitGroup
 }
 
-func Load(path string, nodeID int) (*Runtime, error) {
+func readProfile(path string, nodeID int) (nodeOptions, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nodeOptions{}, false, err
 	}
 	defer f.Close()
 	decoder := json.NewDecoder(io.LimitReader(f, 1<<20))
 	decoder.DisallowUnknownFields()
 	var nodes map[int]nodeOptions
 	if err := decoder.Decode(&nodes); err != nil {
-		return nil, err
+		return nodeOptions{}, false, err
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
-		return nil, errors.New("unexpected data after relay configuration")
+		return nodeOptions{}, false, errors.New("unexpected data after relay configuration")
 	}
 	o, ok := nodes[nodeID]
+	return o, ok, nil
+}
+
+func Load(path string, nodeID int) (*Runtime, error) {
+	o, ok, err := readProfile(path, nodeID)
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, nil
 	}
@@ -121,7 +131,7 @@ func Load(path string, nodeID int) (*Runtime, error) {
 	if !pool.AppendCertsFromPEM(pem) {
 		return nil, errors.New("invalid relay CA")
 	}
-	r := &Runtime{byID: map[uint64]userLease{}, byKey: map[string]uint64{}, incoming: map[int]map[uint64]chan struct{}{}, clients: map[int]Client{}, peers: map[Peer]int{}}
+	r := newRuntime()
 	r.certificate.current.Store(cert)
 	r.certificate.roots = pool
 	r.certificate.client = len(o.Targets) > 0
@@ -164,15 +174,30 @@ func Load(path string, nodeID int) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.listener = l
-	id := make([]byte, 16)
-	if _, err := rand.Read(id); err != nil {
+	if err := r.createSession(); err != nil {
 		l.Close()
 		return nil, err
+	}
+	r.listener, r.server = l, r.listenerServer(pool)
+	return r, nil
+}
+
+func newRuntime() *Runtime {
+	return &Runtime{byID: map[uint64]userLease{}, byKey: map[string]uint64{}, incoming: map[int]map[uint64]chan struct{}{}, clients: map[int]Client{}, peers: map[Peer]int{}}
+}
+
+func (r *Runtime) createSession() error {
+	id := make([]byte, 16)
+	if _, err := rand.Read(id); err != nil {
+		return err
 	}
 	id[6] = (id[6] & 0x0f) | 0x40
 	id[8] = (id[8] & 0x3f) | 0x80
 	r.session = fmt.Sprintf("%x-%x-%x-%x-%x", id[0:4], id[4:6], id[6:8], id[8:10], id[10:])
+	return nil
+}
+
+func (r *Runtime) listenerServer(pool *x509.CertPool) *http.Server {
 	handler := Server{
 		Authorize: func(_ context.Context, p Peer, uid uint64, _ string) (<-chan struct{}, bool) {
 			return r.authorize(p, uid)
@@ -183,13 +208,25 @@ func Load(path string, nodeID int) (*Runtime, error) {
 		}, Record: func(Usage) {},
 		UserCounter: r.counterForUser,
 	}
-	r.server = &http.Server{
+	return &http.Server{
 		ReadHeaderTimeout: handshakeTimeout, MaxHeaderBytes: 2048,
 
 		TLSConfig: &tls.Config{
 			MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert,
 			GetCertificate: r.certificate.forServer, ClientCAs: pool, NextProtos: []string{"http/1.1"},
-			VerifyConnection: func(state tls.ConnectionState) error { return verifyRelayPeer(r.peers, state) },
+			VerifyConnection: func(state tls.ConnectionState) error {
+				r.mu.RLock()
+				defer r.mu.RUnlock()
+				if err := verifyRelayPeer(r.peers, state); err != nil {
+					return err
+				}
+				if r.managedCA != "" {
+					leaf := state.PeerCertificates[0]
+					pin := Peer(sha256.Sum256(leaf.RawSubjectPublicKeyInfo))
+					return leaf.VerifyHostname(fmt.Sprintf("node-%d.relay.invalid", r.peers[pin]))
+				}
+				return nil
+			},
 		},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 			r.mu.Lock()
@@ -204,8 +241,6 @@ func Load(path string, nodeID int) (*Runtime, error) {
 			handler.ServeHTTP(w, req)
 		}),
 	}
-
-	return r, nil
 }
 
 // A public mapping to a private bind needs no public-listener override.
@@ -270,12 +305,14 @@ func (r *Runtime) Close() {
 	}
 	r.incoming = nil
 	r.byKey = nil
+	server, listener := r.server, r.listener
+	r.server, r.listener = nil, nil
 	r.mu.Unlock()
-	if r.server != nil {
-		r.server.Close()
-		r.listener.Close()
-		r.active.Wait()
+	if server != nil {
+		server.Close()
+		listener.Close()
 	}
+	r.active.Wait()
 }
 
 // SetUsers receives the node's existing eligible-user snapshot. Credential
@@ -369,6 +406,8 @@ func (r *Runtime) HasTarget(id int) bool {
 	if r == nil {
 		return false
 	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	_, ok := r.clients[id]
 	return ok
 }
@@ -389,8 +428,8 @@ func (r *Runtime) dial(ctx context.Context, exit int, uid uint64, target string,
 	if r == nil {
 		return nil, errors.New("relay not configured")
 	}
-	client, ok := r.clients[exit]
 	r.mu.RLock()
+	client, ok := r.clients[exit]
 	lease, userOK := r.byID[uid]
 	r.mu.RUnlock()
 	if !ok || !userOK {
