@@ -4,7 +4,9 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/cedar2025/xboard-node/internal/config"
@@ -678,7 +680,13 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 	if sn, ok := nc.TLSSettings["server_name"]; ok {
 		reality["serverNames"] = []string{fmt.Sprintf("%v", sn)}
 		if _, exists := reality["dest"]; !exists {
-			reality["dest"] = fmt.Sprintf("%v:443", sn)
+			port := "443"
+			if raw := nc.TLSSettings["server_port"]; raw != nil {
+				if n, err := strconv.Atoi(fmt.Sprint(raw)); err == nil && n > 0 && n <= 65535 {
+					port = strconv.Itoa(n)
+				}
+			}
+			reality["dest"] = net.JoinHostPort(strings.Trim(fmt.Sprint(sn), "[]"), port)
 		}
 	}
 
