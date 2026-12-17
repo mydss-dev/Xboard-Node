@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os/exec"
 	"sync"
 	"time"
 
@@ -53,6 +54,9 @@ type Orchestrator struct {
 
 	pullInterval time.Duration
 	pushInterval time.Duration
+
+	buildVersion    string
+	releaseUpgrades bool
 }
 
 // New creates a machine orchestrator from the given config.
@@ -69,6 +73,13 @@ func New(cfg *config.Config) *Orchestrator {
 		mailboxes: make(map[int]*controlplane.NodeMailbox),
 		statuses:  make(map[int]chan<- controlplane.StatusChange),
 	}
+}
+
+// SetRunningBuild identifies this running executable. The launcher calls this
+// before Run; multi-instance deployments share a binary and are not upgradeable.
+func (o *Orchestrator) SetRunningBuild(version string, singleInstance bool) {
+	o.buildVersion = version
+	o.releaseUpgrades = singleInstance && stableRelease.MatchString(version) && o.client.CanReceiveUpgrade() && hostSupportsUpgrade()
 }
 
 // Run is the main loop. It blocks until ctx is cancelled.
@@ -107,7 +118,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			o.rediscover(ctx)
 
 		case <-statusTicker.C:
-			o.reportMachineStatus()
+			o.reportMachineStatus(ctx)
 		}
 	}
 }
@@ -250,16 +261,31 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 
 // ─── Machine status reporting ────────────────────────────────────────────
 
-func (o *Orchestrator) reportMachineStatus() {
+func (o *Orchestrator) reportMachineStatus(ctx context.Context) {
 	s := monitor.Collect()
-	if err := o.client.ReportMachineStatus(
+	capable := o.releaseUpgrades && hostSupportsUpgrade()
+	call, cancel := context.WithTimeout(ctx, 8*time.Second)
+	task, err := o.client.ReportMachineStatus(
+		call,
 		s.CPU,
 		[2]uint64{s.MemTotal, s.MemUsed},
 		[2]uint64{s.SwapTotal, s.SwapUsed},
 		[2]uint64{s.DiskTotal, s.DiskUsed},
-		s.NetInSpeed, s.NetOutSpeed,
-	); err != nil {
+		s.NetInSpeed, s.NetOutSpeed, o.buildVersion, capable,
+	)
+	cancel()
+	if err != nil {
 		nlog.Core().Warn("machine status report failed", "error", err)
+		return
+	}
+	if !capable || task == nil {
+		return
+	}
+	_, err = dispatchUpgrade(ctx, o.client, func(ctx context.Context, name string, args ...string) error {
+		return exec.CommandContext(ctx, name, args...).Run()
+	}, o.buildVersion, task)
+	if err != nil {
+		nlog.Core().Warn("machine release upgrade dispatch failed", "error", err)
 	}
 }
 

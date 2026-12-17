@@ -344,7 +344,7 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 
 // ReportMachineStatus sends machine-level load metrics to the panel.
 // netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
-func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
+func (c *Client) ReportMachineStatus(ctx context.Context, cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64, version string, capable bool) (*MachineUpgrade, error) {
 	payload := map[string]interface{}{
 		"cpu":  cpu,
 		"mem":  map[string]interface{}{"total": mem[0], "used": mem[1]},
@@ -354,7 +354,34 @@ func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, net
 	if netIn >= 0 && netOut >= 0 {
 		payload["net"] = map[string]interface{}{"in_speed": netIn, "out_speed": netOut}
 	}
-	return c.postJSON("/api/v2/server/machine/status", payload)
+	if version != "" {
+		payload["version"] = version
+	}
+	capable = capable && c.CanReceiveUpgrade()
+	payload["upgrade_capable"] = capable
+	if !capable {
+		return nil, c.machineUpgradeRequest(ctx, machineStatusPath, payload, false, nil)
+	}
+	var result struct {
+		Upgrade *MachineUpgrade `json:"upgrade"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := c.machineUpgradeRequest(ctx, machineStatusPath, payload, true, &result); err != nil {
+		return nil, err
+	}
+	if result.Upgrade != nil {
+		return result.Upgrade, nil
+	}
+	// Older panels return {"data":true}; upgraded panels may wrap the task.
+	var wrapped struct {
+		Upgrade *MachineUpgrade `json:"upgrade"`
+	}
+	if len(result.Data) > 0 && result.Data[0] == '{' {
+		if err := json.Unmarshal(result.Data, &wrapped); err != nil {
+			return nil, err
+		}
+	}
+	return wrapped.Upgrade, nil
 }
 
 // injectAuth writes authentication fields into a payload map.

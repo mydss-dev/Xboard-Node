@@ -472,8 +472,12 @@ func runUpgrade(args []string) error {
 	// Restart service
 	fmt.Println("Restarting service...")
 	runCommand("systemctl", "daemon-reload")
-	if err := runCommand("systemctl", "restart", serviceName); err != nil {
-		fmt.Println("Restart failed, rolling back...")
+	restartErr := runCommand("systemctl", "restart", serviceName)
+	if restartErr == nil {
+		restartErr = verifyUpgradeProcess()
+	}
+	if restartErr != nil {
+		fmt.Printf("Restart verification failed (%v), rolling back...\n", restartErr)
 		rollbackOK := true
 		if fileExists(backupBinary) {
 			if e := os.Rename(backupBinary, defaultBinaryPath); e != nil {
