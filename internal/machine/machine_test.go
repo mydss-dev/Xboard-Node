@@ -2,9 +2,6 @@ package machine
 
 import (
 	"context"
-	"crypto/ecdh"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -20,6 +17,15 @@ import (
 )
 
 func TestRediscoverRestartsNodeAfterFailedInitialConfiguration(t *testing.T) {
+	// The default test build has no Reality support, so switch to valid plain VLESS.
+	testRediscoverRestartsNode(t, func(c *panel.NodeConfig) {
+		c.TLS = 0
+		c.TLSSettings = nil
+	})
+}
+
+func testRediscoverRestartsNode(t *testing.T, fixConfig func(*panel.NodeConfig)) {
+	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -27,10 +33,6 @@ func TestRediscoverRestartsNodeAfterFailedInitialConfiguration(t *testing.T) {
 	port := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
 
-	key, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	mn := panel.MachineNode{ID: 25, Type: "vless", Name: "local-fixture"}
 	var configured atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -41,14 +43,15 @@ func TestRediscoverRestartsNodeAfterFailedInitialConfiguration(t *testing.T) {
 		case "/api/v2/server/handshake":
 			response = panel.HandshakeResponse{}
 		case "/api/v2/server/config":
-			tls := map[string]any{"server_name": "localhost", "short_id": "0102"}
-			if configured.Load() {
-				tls["private_key"] = base64.RawURLEncoding.EncodeToString(key.Bytes())
-			}
-			response = panel.NodeConfig{
+			cfg := panel.NodeConfig{
 				Protocol: "vless", Network: "tcp", ListenIP: "127.0.0.1",
-				ServerPort: port, TLS: 2, TLSSettings: tls,
+				ServerPort: port, TLS: 2,
+				TLSSettings: map[string]any{"server_name": "localhost", "short_id": "0102"},
 			}
+			if configured.Load() {
+				fixConfig(&cfg)
+			}
+			response = cfg
 		case "/api/v2/server/user":
 			response = panel.UsersResponse{Users: []panel.User{
 				{ID: 1, UUID: "00000000-0000-4000-8000-000000000001"},
