@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -58,7 +60,12 @@ func TestManagedProfileEnrollAndRevokePeerOverTLS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	x, err := NewManaged(3, t.TempDir(), "")
+	dir := t.TempDir()
+	previous := filepath.Join(dir, "previous.json")
+	if err = os.WriteFile(previous, []byte(`{"3":{"listen":"127.0.0.1:18443"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	x, err := NewManaged(3, dir, previous)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +90,9 @@ func TestManagedProfileEnrollAndRevokePeerOverTLS(t *testing.T) {
 	xp := &Profile{CA: caPEM, ListenPort: port, Peers: map[string]int{hex.EncodeToString(pin[:]): 2}}
 	if err = x.ApplyProfile(xp); err != nil {
 		t.Fatal(err)
+	}
+	if addr := x.listener.Addr().(*net.TCPAddr); !addr.IP.Equal(net.IPv4(127, 0, 0, 1)) || addr.Port != int(port) {
+		t.Fatalf("managed profile must keep the local bind address and use the panel port, got %s", addr)
 	}
 	if err = x.EnrollIfDue(ctx, issue(3)); err != nil {
 		t.Fatal(err)

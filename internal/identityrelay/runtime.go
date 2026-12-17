@@ -80,6 +80,7 @@ type Runtime struct {
 	userUsage   sync.Map // uint64 -> *relayUserMeter
 	closed      bool
 	listenPort  uint16
+	listenHost  string
 	managedCA   string
 	active      sync.WaitGroup
 }

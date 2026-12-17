@@ -27,6 +27,13 @@ func NewManaged(node int, dir, previousProfile string) (*Runtime, error) {
 		if err != nil {
 			return nil, err
 		}
+		if ok && o.Listen != "" {
+			// Keep the host's existing bind restriction; the panel still controls the port.
+			if !validRelayBind(o.Listen, o.PublicListener) {
+				return nil, errors.New("invalid existing relay listener address")
+			}
+			r.listenHost, _, _ = net.SplitHostPort(o.Listen)
+		}
 		if ok && o.ManagedCertificate {
 			if !filepath.IsAbs(o.Certificate) || !filepath.IsAbs(o.Key) || filepath.Clean(o.Certificate) == filepath.Clean(o.Key) ||
 				filepath.Clean(o.Certificate) == filepath.Clean(o.CA) || filepath.Clean(o.Key) == filepath.Clean(o.CA) {
@@ -106,7 +113,7 @@ func (r *Runtime) ApplyProfile(profile *Profile) error {
 		r.server, r.listener, r.listenPort = nil, nil, 0
 	}
 	if profile.ListenPort != 0 && r.server == nil {
-		l, err := net.Listen("tcp", ":"+strconv.Itoa(int(profile.ListenPort)))
+		l, err := net.Listen("tcp", net.JoinHostPort(r.listenHost, strconv.Itoa(int(profile.ListenPort))))
 		if err != nil {
 			return fmt.Errorf("open managed relay listener: %w", err)
 		}
