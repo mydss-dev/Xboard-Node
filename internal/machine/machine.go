@@ -116,15 +116,15 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 
 func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	o.mu.Lock()
-	if _, exists := o.nodes[mn.ID]; exists {
+	if _, exists := o.nodes[mn.ID]; exists || ctx.Err() != nil {
 		o.mu.Unlock()
 		return
 	}
 
 	nodeCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
 	mb := controlplane.NewNodeMailbox()
-	o.nodes[mn.ID] = &nodeHandle{cancel: cancel, done: done, mailbox: mb}
+	h := &nodeHandle{cancel: cancel, done: make(chan struct{}), mailbox: mb}
+	o.nodes[mn.ID] = h
 	o.mu.Unlock()
 
 	o.eventsMu.Lock()
@@ -171,8 +171,9 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 		mn.ID, mn.Type, mn.Name))
 
 	go func() {
-		defer close(done)
-		defer o.unregisterNode(mn.ID)
+		defer close(h.done)
+		defer o.finishNode(mn.ID, h)
+		defer cancel()
 		if err := svc.Run(nodeCtx); err != nil {
 			nlog.Core().Error("machine node exited with error",
 				"node_id", mn.ID, "error", err)
@@ -187,12 +188,7 @@ func (o *Orchestrator) stopNode(nodeID int) {
 		o.mu.Unlock()
 		return
 	}
-	delete(o.nodes, nodeID)
 	o.mu.Unlock()
-
-	o.eventsMu.Lock()
-	delete(o.mailboxes, nodeID)
-	o.eventsMu.Unlock()
 
 	nlog.Core().Info(fmt.Sprintf("machine: stopping node %d", nodeID))
 	h.cancel()
@@ -357,10 +353,19 @@ func (o *Orchestrator) registerNode(nodeID int, st chan<- controlplane.StatusCha
 	o.eventsMu.Unlock()
 }
 
-func (o *Orchestrator) unregisterNode(nodeID int) {
+func (o *Orchestrator) finishNode(nodeID int, h *nodeHandle) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.nodes[nodeID] != h {
+		return
+	}
+
+	// Release the slot only after this service exits, so rediscovery can
+	// retry failed nodes without overlapping with a stopping instance.
 	o.eventsMu.Lock()
 	delete(o.mailboxes, nodeID)
 	delete(o.statuses, nodeID)
+	delete(o.nodes, nodeID)
 	o.eventsMu.Unlock()
 }
 
