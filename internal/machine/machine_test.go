@@ -2,6 +2,9 @@ package machine
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -17,21 +20,17 @@ import (
 )
 
 func TestRediscoverRestartsNodeAfterFailedInitialConfiguration(t *testing.T) {
-	// The default test build has no Reality support, so switch to valid plain VLESS.
-	testRediscoverRestartsNode(t, func(c *panel.NodeConfig) {
-		c.TLS = 0
-		c.TLSSettings = nil
-	})
-}
-
-func testRediscoverRestartsNode(t *testing.T, fixConfig func(*panel.NodeConfig)) {
-	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
+
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	mn := panel.MachineNode{ID: 25, Type: "vless", Name: "local-fixture"}
 	var configured atomic.Bool
@@ -49,7 +48,7 @@ func testRediscoverRestartsNode(t *testing.T, fixConfig func(*panel.NodeConfig))
 				TLSSettings: map[string]any{"server_name": "localhost", "short_id": "0102"},
 			}
 			if configured.Load() {
-				fixConfig(&cfg)
+				cfg.TLSSettings["private_key"] = base64.RawURLEncoding.EncodeToString(key.Bytes())
 			}
 			response = cfg
 		case "/api/v2/server/user":
@@ -71,8 +70,9 @@ func testRediscoverRestartsNode(t *testing.T, fixConfig func(*panel.NodeConfig))
 	o := New(&config.Config{
 		Panel:   config.PanelConfig{URL: server.URL},
 		Machine: &config.MachineConfig{MachineID: 9, Token: "fixture"},
-		Kernel:  config.KernelConfig{Type: "singbox", ConfigDir: t.TempDir()},
-		Node:    config.NodeConfig{TrackInterval: 10},
+		Kernel:  config.KernelConfig{Type: "xray", ConfigDir: t.TempDir()},
+		Node:    config.NodeConfig{TrackInterval: 10, DeviceReportInterval: 30},
+		WS:      config.WSConfig{DiscoveryInterval: 300},
 	})
 	defer o.stopAll()
 
