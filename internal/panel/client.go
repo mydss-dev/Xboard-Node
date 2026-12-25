@@ -533,18 +533,20 @@ func (c *Client) ReportRelayUsage(id string, users map[uint64][2]int64) error {
 }
 
 func (c *Client) GetRelayUsers(ctx context.Context) (map[int][]uint64, error) {
+	return retryRelaySync(ctx, c.getRelayUsersOnce)
+}
+
+func (c *Client) getRelayUsersOnce(ctx context.Context) (map[int][]uint64, error) {
 	if c.machineID <= 0 || c.nodeID <= 0 {
 		return nil, fmt.Errorf("relay users require a machine-bound node")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	resp, err := c.doRequestContext(ctx, "POST", "/api/v2/server/relay-users", nil, "")
 	if err != nil {
 		return nil, err
 	}
 	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("relay users request returned %d", resp.StatusCode)
+		return nil, &relaySyncHTTPError{operation: "relay users", status: resp.StatusCode}
 	}
 	var payload struct {
 		Sources map[int][]uint64 `json:"sources"`

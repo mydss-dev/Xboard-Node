@@ -179,9 +179,7 @@ func (s *Service) refreshManagedRelay(ctx context.Context, dir string) {
 	defer ticker.Stop()
 	var previousError string
 	for ctx.Err() == nil {
-		call, cancel := context.WithTimeout(ctx, 5*time.Second)
-		profile, err := client.RelayProfile(call)
-		cancel()
+		profile, err := client.RelayProfile(ctx)
 		if err == nil {
 			err = s.relay.ApplyProfile(profile)
 		}

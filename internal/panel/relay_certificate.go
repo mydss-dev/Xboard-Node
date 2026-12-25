@@ -58,6 +58,10 @@ func (c *Client) IssueRelayCertificate(ctx context.Context, csr string) (string,
 
 // RelayProfile and enrollment use the same authenticated, redirect-free HTTPS channel.
 func (c *Client) RelayProfile(ctx context.Context) (*identityrelay.Profile, error) {
+	return retryRelaySync(ctx, c.relayProfileOnce)
+}
+
+func (c *Client) relayProfileOnce(ctx context.Context) (*identityrelay.Profile, error) {
 	base, err := url.Parse(c.baseURL)
 	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil ||
 		base.RawQuery != "" || base.Fragment != "" || c.machineID <= 0 || c.nodeID <= 0 {
@@ -83,7 +87,7 @@ func (c *Client) RelayProfile(ctx context.Context) (*identityrelay.Profile, erro
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("relay profile responded with HTTP %d", resp.StatusCode)
+		return nil, &relaySyncHTTPError{operation: "relay profile", status: resp.StatusCode}
 	}
 	var result struct {
 		Profile json.RawMessage `json:"profile"`
