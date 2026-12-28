@@ -265,4 +265,4 @@ replace github.com/sagernet/sing-box => github.com/mydss-dev/sing-box v1.14.0-al
 
 replace github.com/xtls/xray-core => github.com/cedar2025/Xray-core v0.0.0-20260409213332-f47935539965
 
-replace github.com/sagernet/sing v0.8.2 => github.com/mydss-dev/sing v0.8.2-mydss.1
+replace github.com/sagernet/sing v0.8.2 => github.com/mydss-dev/sing v0.8.2-mydss.1.0.20261228105805-b744c17870cd
