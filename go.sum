@@ -595,6 +595,8 @@ github.com/mydss-dev/sing v0.8.2-mydss.1.0.20261228105805-b744c17870cd h1:m2yo8m
 github.com/mydss-dev/sing v0.8.2-mydss.1.0.20261228105805-b744c17870cd/go.mod h1:ARkL0gM13/Iv5VCZmci/NuoOlePoIsW0m7BWfln/Hak=
 github.com/mydss-dev/sing-box v1.14.0-alpha.2-mydss.1 h1:DuufaFeTMAc+v654bXMNeG1tsjyyrMPOiupwoqU+GeE=
 github.com/mydss-dev/sing-box v1.14.0-alpha.2-mydss.1/go.mod h1:DTyWqWrjh/DqOHynCUgMhW8fgrkctleficRKwQmh668=
+github.com/mydss-dev/sing-box v1.14.0-alpha.2-mydss.1.0.20261229022902-51cb60ed9821 h1:1tTnklKBZ49QHoKlrjOLYcc+i2Mb0Qxl9FBUytjQDy8=
+github.com/mydss-dev/sing-box v1.14.0-alpha.2-mydss.1.0.20261229022902-51cb60ed9821/go.mod h1:DTyWqWrjh/DqOHynCUgMhW8fgrkctleficRKwQmh668=
 github.com/netlify/open-api/v2 v2.40.0 h1:YPvTt+W9O6n9rAN4z65sjh4HdHRsu7R5USY25NjBiB4=
 github.com/netlify/open-api/v2 v2.40.0/go.mod h1:g4zTkS20wcAzQCJuBfaIw4pUeTPpaKTDMIT/9yiNoNs=
 github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646 h1:zYyBkD/k9seD2A7fsi6Oo2LfFZAehjjQMERAvZLEDnQ=
