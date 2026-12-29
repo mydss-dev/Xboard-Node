@@ -19,7 +19,7 @@ import (
 
 func TestUpgradeRelease(t *testing.T) {
 	// The normal test uses small files. CI also reruns this same path with
-	// actual 64 MiB executables, 64 MiB memory, no swap and a 144 MiB disk.
+	// actual 64 MiB executables, 64 MiB memory, no swap and a 176 MiB disk.
 	installRoot := os.Getenv("XBCTL_TEST_INSTALL_DIR")
 	nodeSize := int64(1 << 20)
 	if installRoot != "" {

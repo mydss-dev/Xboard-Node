@@ -30,7 +30,7 @@ jobs:
           go test -c -o "$RUNNER_TEMP/xbctl-upgrade.test" ./cmd/xbctl
           image="$RUNNER_TEMP/xbctl-upgrade.img"
           mountpoint="$RUNNER_TEMP/xbctl-upgrade-disk"
-          truncate -s 144M "$image"
+          truncate -s 176M "$image"
           mkfs.ext4 -q -F -m 0 "$image"
           mkdir "$mountpoint"
           loop=$(sudo losetup --find --show --direct-io=on "$image")
