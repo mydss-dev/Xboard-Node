@@ -33,8 +33,9 @@ jobs:
           truncate -s 144M "$image"
           mkfs.ext4 -q -F -m 0 "$image"
           mkdir "$mountpoint"
-          sudo mount -o loop "$image" "$mountpoint"
-          trap 'sudo umount "$mountpoint"' EXIT
+          loop=$(sudo losetup --find --show --direct-io=on "$image")
+          trap 'sudo umount "$mountpoint"; sudo losetup -d "$loop"' EXIT
+          sudo mount "$loop" "$mountpoint"
           sudo systemd-run --wait --pipe --collect \
             --property=MemoryMax=64M --property=MemorySwapMax=0 \
             --setenv="XBCTL_TEST_INSTALL_DIR=$mountpoint" \
@@ -82,8 +83,9 @@ jobs:
           truncate -s "$((asset_bytes * 2 + 32 * 1024 * 1024))" "$image"
           mkfs.ext4 -q -F -m 0 "$image"
           mkdir "$mountpoint"
-          sudo mount -o loop "$image" "$mountpoint"
-          trap 'sudo umount "$mountpoint"' EXIT
+          loop=$(sudo losetup --find --show --direct-io=on "$image")
+          trap 'sudo umount "$mountpoint"; sudo losetup -d "$loop"' EXIT
+          sudo mount "$loop" "$mountpoint"
           sudo systemd-run --wait --pipe --collect \
             --property=MemoryMax=64M --property=MemorySwapMax=0 \
             --setenv="XBCTL_TEST_INSTALL_DIR=$mountpoint" \

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -165,18 +166,15 @@ func writeUpgradeFixture(t *testing.T, path, label string, size int64) os.FileIn
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Write real data (not a sparse file) without allocating a binary-sized
-	// buffer. The shell exits before reaching this padding during -v checks.
-	for remaining := size - int64(n); remaining > 0; {
-		var padding [32768]byte
-		for i := range padding {
-			padding[i] = ' '
-		}
-		n, err := f.Write(padding[:min(remaining, int64(len(padding)))])
-		if err != nil {
+	// Reserve real filesystem blocks without dirtying 64 MiB of page cache
+	// merely to prepare the fixture inside the constrained cgroup.
+	if size > int64(n) {
+		if err := syscall.Fallocate(int(f.Fd()), 0, 0, size); err != nil {
 			t.Fatal(err)
 		}
-		remaining -= int64(n)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
