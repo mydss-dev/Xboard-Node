@@ -25,6 +25,20 @@ jobs:
 
       - name: Run tests
         run: make test
+      - name: Verify upgrade on constrained Linux host
+        run: |
+          go test -c -o "$RUNNER_TEMP/xbctl-upgrade.test" ./cmd/xbctl
+          image="$RUNNER_TEMP/xbctl-upgrade.img"
+          mountpoint="$RUNNER_TEMP/xbctl-upgrade-disk"
+          truncate -s 144M "$image"
+          mkfs.ext4 -q -F -m 0 "$image"
+          mkdir "$mountpoint"
+          sudo mount -o loop "$image" "$mountpoint"
+          trap 'sudo umount "$mountpoint"' EXIT
+          sudo systemd-run --wait --pipe --collect \
+            --property=MemoryMax=64M --property=MemorySwapMax=0 \
+            --setenv="XBCTL_TEST_INSTALL_DIR=$mountpoint" \
+            "$RUNNER_TEMP/xbctl-upgrade.test" -test.v -test.run '^TestUpgradeRelease$'
 
   build:
     name: Build
