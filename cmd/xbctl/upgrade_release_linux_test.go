@@ -243,3 +243,60 @@ func TestUpgradeLock(t *testing.T) {
 	}
 	second()
 }
+
+// Test the actual release build, in addition to the sized fixtures. CI supplies
+// the two real ELF paths on its Linux amd64 build job under the same memory cap.
+func TestUpgradeReleaseRealAssets(t *testing.T) {
+	node, cli := os.Getenv("XBCTL_TEST_REAL_NODE"), os.Getenv("XBCTL_TEST_REAL_CLI")
+	if node == "" || cli == "" {
+		t.Skip("requires release-built Linux assets")
+	}
+	dir, err := os.MkdirTemp(os.Getenv("XBCTL_TEST_INSTALL_DIR"), "xbctl-real-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	binaryPath, cliPath := filepath.Join(dir, "xboard-node"), filepath.Join(dir, "xbctl")
+	nodeInfo, err := os.Stat(node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliInfo, err := os.Stat(cli)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldNode := writeUpgradeFixture(t, binaryPath, "old node", nodeInfo.Size())
+	oldCLI := writeUpgradeFixture(t, cliPath, "old cli", cliInfo.Size())
+	shaNode, shaCLI := fixtureChecksum(t, node), fixtureChecksum(t, cli)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/node.sha256":
+			fmt.Fprintln(w, shaNode)
+		case "/cli.sha256":
+			fmt.Fprintln(w, shaCLI)
+		case "/node":
+			http.ServeFile(w, r, node)
+		case "/cli":
+			http.ServeFile(w, r, cli)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	calls := 0
+	ver, err := upgradeRelease(binaryPath, cliPath, server.URL+"/node", server.URL+"/cli", func() error {
+		calls++
+		assertSameInode(t, binaryPath+".bak", oldNode)
+		assertSameInode(t, cliPath+".bak", oldCLI)
+		if fixtureChecksum(t, binaryPath) != shaNode || fixtureChecksum(t, cliPath) != shaCLI {
+			t.Fatal("installed release artifacts differ")
+		}
+		return nil
+	})
+	if err != nil || calls != 1 || !strings.HasPrefix(ver, "xboard-node ") {
+		t.Fatalf("real assets upgrade: version=%q restarts=%d error=%v", ver, calls, err)
+	}
+	assertMissing(t, binaryPath+".bak")
+	assertMissing(t, cliPath+".bak")
+	t.Logf("verified real executable probe %s, node=%d bytes, xbctl=%d bytes", ver, nodeInfo.Size(), cliInfo.Size())
+}

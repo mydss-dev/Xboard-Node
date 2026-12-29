@@ -70,6 +70,27 @@ jobs:
             make build-linux-arm64
           fi
 
+      - name: Verify actual release binaries on constrained Linux host
+        if: matrix.goarch == 'amd64'
+        run: |
+          go test -c -o "$RUNNER_TEMP/xbctl-real.test" ./cmd/xbctl
+          # Two complete versions must fit, but a third full-size backup must not.
+          # Leave 32 MiB for filesystem metadata and normal staging overhead.
+          asset_bytes=$(($(stat -c %s xboard-node-linux-amd64) + $(stat -c %s xbctl-linux-amd64)))
+          image="$RUNNER_TEMP/xbctl-real.img"
+          mountpoint="$RUNNER_TEMP/xbctl-real-disk"
+          truncate -s "$((asset_bytes * 2 + 32 * 1024 * 1024))" "$image"
+          mkfs.ext4 -q -F -m 0 "$image"
+          mkdir "$mountpoint"
+          sudo mount -o loop "$image" "$mountpoint"
+          trap 'sudo umount "$mountpoint"' EXIT
+          sudo systemd-run --wait --pipe --collect \
+            --property=MemoryMax=64M --property=MemorySwapMax=0 \
+            --setenv="XBCTL_TEST_INSTALL_DIR=$mountpoint" \
+            --setenv="XBCTL_TEST_REAL_NODE=$PWD/xboard-node-linux-amd64" \
+            --setenv="XBCTL_TEST_REAL_CLI=$PWD/xbctl-linux-amd64" \
+            "$RUNNER_TEMP/xbctl-real.test" -test.v -test.run '^TestUpgradeReleaseRealAssets$'
+
       - name: Upload xboard-node artifact
         uses: actions/upload-artifact@v4
         with:
